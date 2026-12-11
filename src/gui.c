@@ -490,6 +490,8 @@ static void edit_bar_geom(HWND hwnd, int bar_id, const RECT *cr, int W, int H, B
 }
 
 static void paint_dark_scrollbar(Gui *g, HDC hdc, HWND hwnd, int bar_id, const RECT *cr, int W, int H) {
+    if (bar_id == OBJID_VSCROLL && !edit_wants_vscroll(hwnd)) return;
+    if (bar_id == OBJID_HSCROLL && !edit_wants_hscroll(hwnd)) return;
     BarGeom gm;
     edit_bar_geom(hwnd, bar_id, cr, W, H, &gm);
     RECT bar = gm.bar;
@@ -679,7 +681,6 @@ static bool scrollbar_drag_begin(Gui *g, HWND hwnd, LPARAM lp) {
         scroll_drag.dir = mp < (sb == SB_VERT ? gm.thumb.top : gm.thumb.left) ? -1 : 1;
     }
     SetCapture(hwnd);
-    SetCursor(LoadCursorW(NULL, (LPCWSTR)(INT_PTR)(sb == SB_VERT ? IDC_SIZENS : IDC_SIZEWE)));
     SetTimer(hwnd, EDIT_DRAG_TIMER, 15, NULL);
     if (scroll_drag.mode == 1) drag_send_scroll(hwnd, sb, drag_page_cmd(), 0);
     else if (scroll_drag.mode == 2) drag_send_scroll(hwnd, sb, drag_line_cmd(), 0);
@@ -716,7 +717,6 @@ static void scrollbar_drag_move(Gui *g, HWND hwnd, POINT sp) {
             drag_send_scroll(hwnd, scroll_drag.sb, SB_THUMBTRACK, new_pos);
         }
     }
-    SetCursor(LoadCursorW(NULL, (LPCWSTR)(INT_PTR)(scroll_drag.sb == SB_VERT ? IDC_SIZENS : IDC_SIZEWE)));
     paint_dark_edit_nc(g, hwnd);
 }
 
@@ -767,6 +767,28 @@ static LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARA
         }
         return CallWindowProcW(old_edit_proc, hwnd, msg, wp, lp);
     }
+    if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) {
+        /* Without native scrollbar styles the edit ignores the wheel;
+         * apply scrolling ourselves via EM_LINESCROLL. */
+        int delta = (short)HIWORD(wp);
+        UINT lines = 3;
+        SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+        bool horiz = msg == WM_MOUSEHWHEEL;
+        int amount = lines == WHEEL_PAGESCROLL
+            ? (horiz ? edit_visible_chars(hwnd) : edit_visible_lines(hwnd))
+            : (int)lines;
+        int scroll = -(delta * amount) / WHEEL_DELTA;
+        if (scroll == 0 && delta != 0) scroll = delta > 0 ? -1 : 1;
+        if (horiz) {
+            edit_hpos += scroll;
+            if (edit_hpos < 0) edit_hpos = 0;
+            CallWindowProcW(old_edit_proc, hwnd, EM_LINESCROLL, (WPARAM)scroll, 0);
+        } else {
+            CallWindowProcW(old_edit_proc, hwnd, EM_LINESCROLL, 0, (LPARAM)scroll);
+        }
+        if (g) paint_dark_edit_nc(g, hwnd);
+        return 0;
+    }
     if (g) {
         if (msg == WM_NCLBUTTONDOWN && scrollbar_drag_begin(g, hwnd, lp)) return 0;
         if (scroll_drag.hwnd == hwnd) {
@@ -793,17 +815,7 @@ static LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARA
                 return 0;
             }
         }
-        if (msg == WM_SETCURSOR) {
-            int ht = (int)LOWORD(lp);
-            if (ht == HTVSCROLL || ht == HTBOTTOMRIGHT) {
-                SetCursor(LoadCursorW(NULL, (LPCWSTR)(INT_PTR)IDC_SIZENS));
-                return TRUE;
-            }
-            if (ht == HTHSCROLL) {
-                SetCursor(LoadCursorW(NULL, (LPCWSTR)(INT_PTR)IDC_SIZEWE));
-                return TRUE;
-            }
-        }
+
         if (msg == WM_NCPAINT) {
             /* Custom NC paint only (scrollbars have no native styles to draw). */
             paint_dark_edit_nc(g, hwnd);
@@ -1481,6 +1493,24 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else if (id == ID_TRAY_TOGGLE) do_start_stop(g);
         else if (id == ID_TRAY_EXIT) do_exit(g);
         return 0;
+    }
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL: {
+        /* DefWindowProc only forwards wheel messages to children with
+         * scrollbar styles; ours have none, so forward to the edit under
+         * the cursor ourselves. */
+        if (g) {
+            POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            HWND w = WindowFromPoint(pt);
+            if (w && GetAncestor(w, GA_ROOT) == hwnd) {
+                WCHAR cls[16];
+                if (GetClassNameW(w, cls, ARRAYSIZE(cls)) && lstrcmpiW(cls, L"Edit") == 0) {
+                    SendMessageW(w, msg, wp, lp);
+                    return 0;
+                }
+            }
+        }
+        break;
     }
     case WM_TIMER:
         if (g) poll_tick(g);
