@@ -1,4 +1,0 @@
-#include <windows.h>
-
-201 RCDATA "..\\binaries\\WinDivert.dll"
-202 RCDATA "..\\binaries\\WinDivert64.sys"

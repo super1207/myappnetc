@@ -74,9 +74,4 @@ int divert_run(DivertProxy *p, char *err, size_t errlen);
 HANDLE divert_ready_event(DivertProxy *p);  /* signaled once listeners+loops started */
 void divert_cancel(DivertProxy *p);
 
-/* Test/host introspection (mirrors Go package-private cfg access used by tests):
- * route selected for a process path + remote target, ""/"default"/route name or NULL. */
-const char *divert_debug_select_route(DivertProxy *p, const char *process_path, const AddrPort *remote);
-bool divert_debug_targets_match(DivertProxy *p, const AddrPort *target);
-
 #endif

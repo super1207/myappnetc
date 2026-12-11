@@ -47,7 +47,6 @@ struct DivertRouter {
     int queue_cap;
     int queue_head, queue_tail, queue_len;
     bool jobs_closed;
-    int limit;
     bool stopping, bypass;
     int64_t next_sweep_ms;
     uint64_t fallbacks[5];
@@ -72,7 +71,6 @@ DivertRouter *divert_router_new(const DivertTargetSet *targets, DivertFlowTable 
     r->inject_ctx = inject_ctx;
     r->queue_cap = 256;
     r->queue = xmalloc(sizeof(DivertOwnerJob *) * (size_t)r->queue_cap);
-    r->limit = DIVERT_DECISION_LIMIT;
     return r;
 }
 
@@ -344,7 +342,7 @@ void divert_router_process(DivertRouter *r, uint8_t *raw, size_t len, DivertAddr
         LeaveCriticalSection(&r->mu);
         return;
     }
-    if ((int)(r->direct_count + r->pending_count) >= r->limit) {
+    if ((int)(r->direct_count + r->pending_count) >= DIVERT_DECISION_LIMIT) {
         r->bypass = true;
         r->fallbacks[4]++;
         /* snapshot pending jobs (release deletes while iterating) */
@@ -454,42 +452,3 @@ void divert_router_stop(DivertRouter *r) {
     WakeAllConditionVariable(&r->jobs_cond);
     LeaveCriticalSection(&r->mu);
 }
-
-size_t divert_router_pending_count(DivertRouter *r) {
-    EnterCriticalSection(&r->mu);
-    size_t n = r->pending_count;
-    LeaveCriticalSection(&r->mu);
-    return n;
-}
-size_t divert_router_direct_count(DivertRouter *r) {
-    EnterCriticalSection(&r->mu);
-    size_t n = r->direct_count;
-    LeaveCriticalSection(&r->mu);
-    return n;
-}
-size_t divert_router_queued(DivertRouter *r) {
-    EnterCriticalSection(&r->mu);
-    size_t n = (size_t)r->queue_len;
-    LeaveCriticalSection(&r->mu);
-    return n;
-}
-void divert_router_set_limit(DivertRouter *r, int limit) {
-    EnterCriticalSection(&r->mu);
-    r->limit = limit;
-    LeaveCriticalSection(&r->mu);
-}
-void divert_router_set_queue_capacity(DivertRouter *r, int cap) {
-    EnterCriticalSection(&r->mu);
-    free(r->queue);
-    r->queue_cap = cap;
-    r->queue = cap > 0 ? xmalloc(sizeof(DivertOwnerJob *) * (size_t)cap) : NULL;
-    r->queue_head = r->queue_tail = r->queue_len = 0;
-    LeaveCriticalSection(&r->mu);
-}
-bool divert_router_is_bypass(DivertRouter *r) {
-    EnterCriticalSection(&r->mu);
-    bool b = r->bypass;
-    LeaveCriticalSection(&r->mu);
-    return b;
-}
-int64_t divert_job_deadline(DivertOwnerJob *job) { return job->deadline_ms; }

@@ -475,13 +475,6 @@ int divert_run(DivertProxy *p, char *err, size_t errlen) {
     return divert_run_internal(p, err, errlen);
 }
 
-const char *divert_debug_select_route(DivertProxy *p, const char *process_path, const AddrPort *remote) {
-    return divert_select_route_internal(p, process_path, remote);
-}
-bool divert_debug_targets_match(DivertProxy *p, const AddrPort *target) {
-    return divert_target_set_matches(&p->target_set, target);
-}
-
 /* ---- LoadConfig (strict standalone CLI JSON) ---- */
 static int json_to_strlist(const JsonVal *v, StrList *out, char *err, size_t errlen) {
     sl_init(out);

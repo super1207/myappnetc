@@ -27,17 +27,10 @@ void divert_router_expire(DivertRouter *r, int64_t now_ms_value);
 void divert_router_stop(DivertRouter *r);
 void divert_router_take_fallbacks(DivertRouter *r, uint64_t out5[5]);
 
-/* Worker support (run loop owns threads; tests drive manually).
+/* Worker support (run loop owns threads).
  * Pop returns job handle or NULL when queue closed+empty. */
 typedef struct DivertOwnerJob DivertOwnerJob;
 DivertOwnerJob *divert_router_next_job(DivertRouter *r); /* blocks */
 void divert_router_resolve(DivertRouter *r, DivertOwnerJob *job);
-size_t divert_router_pending_count(DivertRouter *r);
-size_t divert_router_direct_count(DivertRouter *r);
-size_t divert_router_queued(DivertRouter *r);
-void divert_router_set_limit(DivertRouter *r, int limit); /* tests */
-void divert_router_set_queue_capacity(DivertRouter *r, int cap); /* tests (before use) */
-bool divert_router_is_bypass(DivertRouter *r);
-int64_t divert_job_deadline(DivertOwnerJob *job);
 
 #endif

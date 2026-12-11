@@ -1,87 +1,11 @@
 #include "driver_svc.h"
 #include <string.h>
-#include <stdio.h>
 
 #define ERROR_SERVICE_DOES_NOT_EXIST_K 1060u
 #define ERROR_SERVICE_MARKED_FOR_DELETE_K 1072u
 #define ERROR_SERVICE_NOT_ACTIVE_K 1062u
 
 static const WCHAR *kServiceName = L"WinDivert";
-
-typedef struct {
-    SC_HANDLE svc;
-} RealSvc;
-
-static int real_control_stop(void *ctx, DWORD *state_out, DWORD *gle_out) {
-    RealSvc *r = (RealSvc *)ctx;
-    SERVICE_STATUS st;
-    if (!ControlService(r->svc, SERVICE_CONTROL_STOP, &st)) {
-        *gle_out = GetLastError();
-        return -1;
-    }
-    *state_out = st.dwCurrentState;
-    return 0;
-}
-static int real_query(void *ctx, DWORD *state_out, DWORD *gle_out) {
-    RealSvc *r = (RealSvc *)ctx;
-    SERVICE_STATUS st;
-    if (!QueryServiceStatus(r->svc, &st)) {
-        *gle_out = GetLastError();
-        return -1;
-    }
-    *state_out = st.dwCurrentState;
-    return 0;
-}
-static int real_delete(void *ctx, DWORD *gle_out) {
-    RealSvc *r = (RealSvc *)ctx;
-    if (!DeleteService(r->svc)) {
-        *gle_out = GetLastError();
-        return -1;
-    }
-    return 0;
-}
-
-int unload_windivert_service(const WinDivertSvcOps *ops, int timeout_ms, char *err, size_t errlen) {
-    DWORD state = 0;
-    DWORD gle = 0;
-    int crc = ops->control_stop(ops->ctx, &state, &gle);
-    if (crc != 0 && gle != ERROR_SERVICE_NOT_ACTIVE_K) {
-        set_err_win32(err, errlen, "停止 WinDivert 服务失败（可能仍被其他程序使用）：", gle);
-        return -1;
-    }
-    if (crc == 0) {
-        int64_t deadline = now_ms() + timeout_ms;
-        bool stopped = false;
-        while (now_ms() < deadline) {
-            gle = 0;
-            if (ops->query(ops->ctx, &state, &gle) != 0) {
-                set_err_win32(err, errlen, "查询 WinDivert 服务状态：", gle);
-                return -1;
-            }
-            if (state == SERVICE_STOPPED) { stopped = true; break; }
-            Sleep(100);
-        }
-        if (!stopped) {
-            /* Go checks status after loop (which may be stale/running) */
-            gle = 0;
-            DWORD st2 = state;
-            if (ops->query(ops->ctx, &st2, &gle) != 0) {
-                set_err_win32(err, errlen, "查询 WinDivert 服务状态：", gle);
-                return -1;
-            }
-            if (st2 != SERVICE_STOPPED) {
-                set_err(err, errlen, "WinDivert 驱动未能停止");
-                return -1;
-            }
-        }
-    }
-    gle = 0;
-    if (ops->delete_svc(ops->ctx, &gle) != 0 && gle != ERROR_SERVICE_MARKED_FOR_DELETE_K) {
-        set_err_win32(err, errlen, "删除 WinDivert 服务：", gle);
-        return -1;
-    }
-    return 0;
-}
 
 int unload_windivert_driver(char *err, size_t errlen) {
     SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
@@ -98,14 +22,52 @@ int unload_windivert_driver(char *err, size_t errlen) {
         set_err_win32(err, errlen, "打开 WinDivert 服务：", gle);
         return -1;
     }
-    RealSvc real;
-    real.svc = svc;
-    WinDivertSvcOps ops;
-    ops.ctx = &real;
-    ops.control_stop = real_control_stop;
-    ops.query = real_query;
-    ops.delete_svc = real_delete;
-    int rc = unload_windivert_service(&ops, 5000, err, errlen);
+
+    int rc = -1;
+    SERVICE_STATUS status;
+    DWORD gle;
+    if (!ControlService(svc, SERVICE_CONTROL_STOP, &status)) {
+        gle = GetLastError();
+        if (gle != ERROR_SERVICE_NOT_ACTIVE_K) {
+            set_err_win32(err, errlen, "停止 WinDivert 服务失败（可能仍被其他程序使用）：", gle);
+            goto cleanup;
+        }
+    } else {
+        int64_t deadline = now_ms() + 5000;
+        bool stopped = false;
+        while (now_ms() < deadline) {
+            if (!QueryServiceStatus(svc, &status)) {
+                set_err_win32(err, errlen, "查询 WinDivert 服务状态：", GetLastError());
+                goto cleanup;
+            }
+            if (status.dwCurrentState == SERVICE_STOPPED) {
+                stopped = true;
+                break;
+            }
+            Sleep(100);
+        }
+        if (!stopped) {
+            if (!QueryServiceStatus(svc, &status)) {
+                set_err_win32(err, errlen, "查询 WinDivert 服务状态：", GetLastError());
+                goto cleanup;
+            }
+            if (status.dwCurrentState != SERVICE_STOPPED) {
+                set_err(err, errlen, "WinDivert 驱动未能停止");
+                goto cleanup;
+            }
+        }
+    }
+
+    if (!DeleteService(svc)) {
+        gle = GetLastError();
+        if (gle != ERROR_SERVICE_MARKED_FOR_DELETE_K) {
+            set_err_win32(err, errlen, "删除 WinDivert 服务：", gle);
+            goto cleanup;
+        }
+    }
+    rc = 0;
+
+cleanup:
     CloseServiceHandle(svc);
     CloseServiceHandle(scm);
     return rc;

@@ -23,7 +23,7 @@ try {
     New-Item -ItemType Directory -Force -Path $Output | Out-Null
 
     # Build the C executable (embeds manifest, icon and official WinDivert binaries).
-    & (Join-Path $project 'build.ps1') -Configuration Release -SkipTests
+    & (Join-Path $project 'build.ps1') -Configuration Release
     if ($LASTEXITCODE -ne 0) { throw 'myappnet build failed' }
     Copy-Item -LiteralPath (Join-Path $project 'build\myappnet.exe') -Destination (Join-Path $Output 'myappnet.exe') -Force
 

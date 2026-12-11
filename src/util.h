@@ -69,7 +69,7 @@ char *trim_suffix_dup(const char *s, const char *suffix);
 bool ascii_equal_fold(const char *a, const char *b);
 bool contains_any(const char *s, const char *chars);
 
-/* Case-insensitive substring test on ASCII needle (needle already lowercase) */
+/* Case-insensitive ASCII substring match; needle is already lowercase. */
 bool contains_ascii_fold(const char *haystack, const char *needle_lower);
 
 /* Split helpers producing cleaned lists (see config.c split_lines) */
