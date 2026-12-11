@@ -85,7 +85,7 @@ typedef struct {
 static const LocalizeEntry kLocalize[] = {
     {"add at least one application executable name or full path", "请至少填写一个应用程序文件名或完整路径。"},
     {"apps must contain executable names or full paths, without wildcards", "应用程序请填写 exe 文件名或完整路径，不支持通配符。"},
-    {"socks5 must be a numeric loopback ip:port", "SOCKS5 地址应填写本机回环 IP 和端口，例如 127.0.0.1:1080。"},
+    {"socks5 must be a numeric loopback ip:port", "SOCKS5 地址应填写本机回环 IP 和端口，例如 127.0.0.1:7890。"},
     {"specify either socks5 or handler, not both", "内部配置错误：转发方式不能同时指定 SOCKS5 和自定义处理器。"},
     {"please enter a complete domain", "域名格式无效；请输入完整域名，不要填写 URL、端口或通配符。"},
     {"domain format is invalid", "域名格式无效，请检查域名各段。"},
@@ -968,7 +968,7 @@ static bool create_controls(Gui *g, const ManagerState *initial, char *err, size
     g->proxy_groupbox = make_groupbox(g->root_composite, IDC_PROXY_GROUPBOX, L"代理服务器", g->font_bold, &g->proxy_groupbox_btn);
     g->proxy_composite = make_container(g->proxy_groupbox, IDC_PROXY_COMPOSITE);
     g->socks_edit = make_edit(g->proxy_composite, IDC_SOCKS_EDIT, g->font_bold, ES_AUTOHSCROLL, WS_EX_CLIENTEDGE);
-    SendMessageW(g->socks_edit, EM_SETCUEBANNER, TRUE, (LPARAM)L"127.0.0.1:1080");
+    SendMessageW(g->socks_edit, EM_SETCUEBANNER, TRUE, (LPARAM)L"127.0.0.1:7890");
     set_text_utf8(g->socks_edit, initial->config.socks5);
 
     g->domains_groupbox = make_groupbox(g->root_composite, IDC_DOMAINS_GROUPBOX, L"目标域名（可选）", g->font_bold, &g->domains_groupbox_btn);

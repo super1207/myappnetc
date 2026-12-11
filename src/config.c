@@ -11,7 +11,7 @@ void user_config_init(UserConfig *c) {
     memset(c, 0, sizeof(*c));
     sl_init(&c->apps);
     sl_init(&c->domains);
-    c->socks5 = xstrdup("127.0.0.1:1080");
+    c->socks5 = xstrdup("127.0.0.1:7890");
 }
 void user_config_free(UserConfig *c) {
     sl_free(&c->apps);
@@ -55,7 +55,7 @@ void user_config_clean(UserConfig *c) {
     char *t = trim_space(c->socks5);
     free(c->socks5);
     if (*t) c->socks5 = t;
-    else { free(t); c->socks5 = xstrdup("127.0.0.1:1080"); }
+    else { free(t); c->socks5 = xstrdup("127.0.0.1:7890"); }
 }
 
 static int cmp_qsort(const void *a, const void *b) {

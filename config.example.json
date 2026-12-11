@@ -2,7 +2,7 @@
   "apps": [
     "example.exe"
   ],
-  "socks5": "127.0.0.1:1080",
+  "socks5": "127.0.0.1:7890",
   "domains": [
     "api.example.com"
   ]

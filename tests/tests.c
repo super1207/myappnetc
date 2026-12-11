@@ -122,7 +122,7 @@ static void test_engine_config_no_targets_and_handler_omits_socks(void) {
     char err[1024];
     CHECK(engine_config(&c, &clean, &engine, err, sizeof(err)) == 0, "engine_config: %s", err);
     CHECK(engine.ntargets == 0, "targets must be empty, got %zu", engine.ntargets);
-    CHECK(strcmp(engine.socks5, "127.0.0.1:1080") == 0, "socks5 = %s", engine.socks5);
+    CHECK(strcmp(engine.socks5, "127.0.0.1:7890") == 0, "socks5 = %s", engine.socks5);
     divert_config_free(&engine);
     user_config_free(&clean);
     /* handler variant */

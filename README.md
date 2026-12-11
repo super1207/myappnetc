@@ -15,7 +15,7 @@ MyAppNet 是一款用 C 语言编写的 Windows 原生桌面程序，可将指�
 
 官方 WinDivert `WinDivert.dll` 与 `WinDivert64.sys` 已作为资源内嵌在 `myappnet.exe` 中：启动代理时会把它们释放到 exe 所在目录，并与内嵌内容逐字节校验后使用。停止代理时会卸载驱动。
 
-启动前请确保本机 SOCKS5 服务已运行。HTTP/HTTPS 代理（含 HTTP CONNECT）当前不支持。常见 SOCKS5 地址示例：`127.0.0.1:1080`；请根据代理客户端的实际 SOCKS5 监听端口填写。
+启动前请确保本机 SOCKS5 服务已运行。HTTP/HTTPS 代理（含 HTTP CONNECT）当前不支持。默认 SOCKS5 地址为 `127.0.0.1:7890`；请根据代理客户端的实际 SOCKS5 监听端口填写。
 
 ## 构建
 
