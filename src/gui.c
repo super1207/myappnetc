@@ -376,25 +376,133 @@ static void theme_set_explorer(HWND h) {
 /* Dark-mode non-client paint for edits: repaint the client-edge border and
  * built-in scrollbars in theme colors. Hit testing/mouse handling stay with
  * the default edit proc, so scrolling behavior is unchanged. */
-static void paint_dark_scrollbar(Gui *g, HDC hdc, HWND hwnd, int bar_id, const RECT *wrect) {
-    SCROLLBARINFO sbi;
-    ZeroMemory(&sbi, sizeof(sbi));
-    sbi.cbSize = sizeof(sbi);
-    if (!GetScrollBarInfo(hwnd, bar_id, &sbi)) return;
-    RECT bar = sbi.rcScrollBar;
-    OffsetRect(&bar, -wrect->left, -wrect->top);
+/* Fully custom scrollbars: native edit scrollbars are hidden (styles
+ * stripped in make_edit) because the system paints them light during
+ * drags/paints. Space is reserved via WM_NCCALCSIZE; geometry and scroll
+ * position come from EM_* queries, not GetScrollInfo (unavailable without
+ * native scrollbar styles). */
+static bool edit_wants_vscroll(HWND h) {
+    int id = GetDlgCtrlID(h);
+    return id == 1002 || id == 1006 || id == 1010;
+}
+
+static bool edit_wants_hscroll(HWND h) { return GetDlgCtrlID(h) == 1010; }
+
+static int edit_hpos; /* tracked horizontal scroll pos (logs edit only) */
+
+typedef struct {
+    RECT bar;
+    RECT track;
     RECT thumb;
-    if (bar_id == OBJID_VSCROLL)
-        SetRect(&thumb, bar.left, bar.top + sbi.xyThumbTop, bar.right, bar.top + sbi.xyThumbBottom);
-    else
-        SetRect(&thumb, bar.left + sbi.xyThumbTop, bar.top, bar.left + sbi.xyThumbBottom, bar.bottom);
-    FillRect(hdc, &bar, g->surface_dark);
-    FillRect(hdc, &thumb, g->btn_dark);
-    HBRUSH border = CreateSolidBrush(RGB(0x4A, 0x52, 0x61));
+    int btn;
+} BarGeom;
+
+static void edit_client_win_rect(HWND hwnd, const RECT *wr, RECT *cr) {
+    GetClientRect(hwnd, cr);
+    POINT co = {cr->left, cr->top};
+    ClientToScreen(hwnd, &co);
+    int ox = co.x - wr->left, oy = co.y - wr->top;
+    cr->left += ox; cr->top += oy; cr->right += ox; cr->bottom += oy;
+}
+
+static void edit_font_metrics(HWND hwnd, int *line_h, int *char_w) {
+    *line_h = 16;
+    *char_w = 8;
+    HFONT f = (HFONT)SendMessageW(hwnd, WM_GETFONT, 0, 0);
+    HDC dc = GetDC(hwnd);
+    if (!dc) return;
+    HGDIOBJ old = f ? SelectObject(dc, f) : NULL;
+    TEXTMETRICW tm;
+    if (GetTextMetricsW(dc, &tm)) {
+        if (tm.tmHeight + tm.tmExternalLeading > 0)
+            *line_h = tm.tmHeight + tm.tmExternalLeading;
+        if (tm.tmAveCharWidth > 0) *char_w = tm.tmAveCharWidth;
+    }
+    if (old) SelectObject(dc, old);
+    ReleaseDC(hwnd, dc);
+}
+
+static int edit_visible_lines(HWND hwnd) {
+    RECT cr;
+    GetClientRect(hwnd, &cr);
+    int lh, cw;
+    edit_font_metrics(hwnd, &lh, &cw);
+    int v = (cr.bottom - cr.top) / lh;
+    return v > 0 ? v : 1;
+}
+
+static int edit_visible_chars(HWND hwnd) {
+    RECT cr;
+    GetClientRect(hwnd, &cr);
+    int lh, cw;
+    edit_font_metrics(hwnd, &lh, &cw);
+    int v = (cr.right - cr.left) / cw;
+    return v > 0 ? v : 1;
+}
+
+static int edit_max_line_len(HWND hwnd) {
+    int count = (int)SendMessageW(hwnd, EM_GETLINECOUNT, 0, 0);
+    if (count > 5000) count = 5000;
+    int mx = 0;
+    for (int i = 0; i < count; i++) {
+        int len = (int)SendMessageW(hwnd, EM_LINELENGTH, (WPARAM)i, 0);
+        if (len > mx) mx = len;
+    }
+    return mx;
+}
+
+static void edit_bar_geom(HWND hwnd, int bar_id, const RECT *cr, int W, int H, BarGeom *out) {
+    bool vert = bar_id == OBJID_VSCROLL;
+    out->btn = vert ? GetSystemMetrics(SM_CXVSCROLL) : GetSystemMetrics(SM_CYHSCROLL);
+    if (vert) SetRect(&out->bar, cr->right, cr->top, W, cr->bottom);
+    else SetRect(&out->bar, cr->left, cr->bottom, cr->right, H);
+    out->track = out->bar;
+    if (vert) { out->track.top += out->btn; out->track.bottom -= out->btn; }
+    else { out->track.left += out->btn; out->track.right -= out->btn; }
+    int inner_len = vert ? out->track.bottom - out->track.top
+                         : out->track.right - out->track.left;
+    int start = vert ? out->track.top : out->track.left;
+    int tlen = inner_len > 0 ? inner_len : 0;
+    int range, page, pos;
+    if (vert) {
+        range = (int)SendMessageW(hwnd, EM_GETLINECOUNT, 0, 0);
+        page = edit_visible_lines(hwnd);
+        pos = (int)SendMessageW(hwnd, EM_GETFIRSTVISIBLELINE, 0, 0);
+    } else {
+        range = edit_max_line_len(hwnd);
+        page = edit_visible_chars(hwnd);
+        pos = edit_hpos;
+    }
+    if (range > 0 && inner_len > 0) {
+        tlen = (int)((long long)inner_len * page / range);
+        if (tlen < 16) tlen = 16;
+        if (tlen > inner_len) tlen = inner_len;
+        int movable = range - page;
+        if (movable > 0) {
+            int p = pos;
+            if (p < 0) p = 0;
+            if (p > movable) p = movable;
+            start += (int)((long long)p * (inner_len - tlen) / movable);
+        }
+    }
+    if (vert) SetRect(&out->thumb, out->bar.left, start, out->bar.right, start + tlen);
+    else SetRect(&out->thumb, start, out->bar.top, start + tlen, out->bar.bottom);
+}
+
+static void paint_dark_scrollbar(Gui *g, HDC hdc, HWND hwnd, int bar_id, const RECT *cr, int W, int H) {
+    BarGeom gm;
+    edit_bar_geom(hwnd, bar_id, cr, W, H, &gm);
+    RECT bar = gm.bar;
+    RECT thumb = gm.thumb;
+    HBRUSH trackbr = g->dark ? g->surface_dark : GetSysColorBrush(COLOR_BTNFACE);
+    HBRUSH thumbbr = g->dark ? g->btn_dark : GetSysColorBrush(COLOR_BTNFACE);
+    FillRect(hdc, &bar, trackbr);
+    FillRect(hdc, &thumb, thumbbr);
+    HBRUSH border = CreateSolidBrush(g->dark ? RGB(0x4A, 0x52, 0x61) : RGB(0xAD, 0xAD, 0xAD));
     FrameRect(hdc, &thumb, border);
-    HBRUSH arrowbr = g->btn_dark;
-    COLORREF arrowc = RGB(0xC8, 0xCD, 0xD6);
-    int b = sbi.dxyLineButton;
+    HBRUSH arrowbr = thumbbr;
+    COLORREF arrowc = g->dark ? RGB(0xC8, 0xCD, 0xD6) : RGB(0, 0, 0);
+    int b = gm.btn;
     if (b > 0) {
         RECT a1, a2;
         POINT pts1[3], pts2[3];
@@ -457,23 +565,9 @@ static void paint_dark_edit_nc(Gui *g, HWND hwnd) {
     RECT full = {0, 0, W, H};
     FrameRect(hdc, &full, border);
     DeleteObject(border);
-    paint_dark_scrollbar(g, hdc, hwnd, OBJID_VSCROLL, &wr);
-    paint_dark_scrollbar(g, hdc, hwnd, OBJID_HSCROLL, &wr);
+    paint_dark_scrollbar(g, hdc, hwnd, OBJID_VSCROLL, &cr, W, H);
+    paint_dark_scrollbar(g, hdc, hwnd, OBJID_HSCROLL, &cr, W, H);
     ReleaseDC(hwnd, hdc);
-}
-
-/* Backstop for stray light scrollbar repaints outside paint messages. */
-static DWORD WINAPI drag_repaint_thread(LPVOID arg) {
-    Gui *g = (Gui *)arg;
-    while (IsWindow(g->hwnd)) {
-        if (g->dark) {
-            HWND edits[4] = {g->apps_edit, g->socks_edit, g->domains_edit, g->logs_edit};
-            for (int i = 0; i < 4; i++)
-                if (edits[i] && IsWindow(edits[i])) paint_dark_edit_nc(g, edits[i]);
-        }
-        Sleep(50);
-    }
-    return 0;
 }
 
 #define EDIT_DRAG_TIMER 777
@@ -496,18 +590,39 @@ typedef struct {
 static ScrollDrag scroll_drag;
 
 static void drag_send_scroll(HWND hwnd, int sb, int cmd, int pos) {
-    UINT msg = sb == SB_VERT ? WM_VSCROLL : WM_HSCROLL;
+    /* No native scrollbar styles: apply scrolling via EM_LINESCROLL. */
+    int dx = 0, dy = 0;
     if (cmd == SB_THUMBTRACK) {
-        /* The edit reads the track position from scroll info during thumb
-         * tracking; native tracking updates it via SetScrollInfo first. */
-        SCROLLINFO si;
-        ZeroMemory(&si, sizeof(si));
-        si.cbSize = sizeof(si);
-        si.fMask = SIF_TRACKPOS;
-        si.nTrackPos = pos;
-        SetScrollInfo(hwnd, sb, &si, TRUE);
+        if (sb == SB_VERT) {
+            int first = (int)SendMessageW(hwnd, EM_GETFIRSTVISIBLELINE, 0, 0);
+            dy = pos - first;
+        } else {
+            dx = pos - edit_hpos;
+            edit_hpos = pos;
+            if (edit_hpos < 0) edit_hpos = 0;
+        }
+    } else if (sb == SB_VERT) {
+        int page = edit_visible_lines(hwnd);
+        switch (cmd) {
+        case SB_LINEUP: dy = -1; break;
+        case SB_LINEDOWN: dy = 1; break;
+        case SB_PAGEUP: dy = -page; break;
+        case SB_PAGEDOWN: dy = page; break;
+        default: return;
+        }
+    } else {
+        int page = edit_visible_chars(hwnd);
+        switch (cmd) {
+        case SB_LINELEFT: dx = -1; break;
+        case SB_LINERIGHT: dx = 1; break;
+        case SB_PAGELEFT: dx = -page; break;
+        case SB_PAGERIGHT: dx = page; break;
+        default: return;
+        }
+        edit_hpos += dx;
+        if (edit_hpos < 0) edit_hpos = 0;
     }
-    CallWindowProcW(old_edit_proc, hwnd, msg, MAKEWPARAM(cmd, (WORD)pos), 0);
+    CallWindowProcW(old_edit_proc, hwnd, EM_LINESCROLL, (WPARAM)dx, (LPARAM)dy);
 }
 
 static int drag_page_cmd(void) {
@@ -521,53 +636,47 @@ static int drag_line_cmd(void) {
 }
 
 static bool scrollbar_drag_begin(Gui *g, HWND hwnd, LPARAM lp) {
-    /* NC mouse messages carry screen coordinates; convert to client coords. */
-    POINT sp = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-    LRESULT ht = CallWindowProcW(old_edit_proc, hwnd, WM_NCHITTEST, 0, MAKELPARAM(sp.x, sp.y));
-    if (ht != HTVSCROLL && ht != HTHSCROLL) return false;
-    int bar_id = ht == HTVSCROLL ? OBJID_VSCROLL : OBJID_HSCROLL;
-    int sb = ht == HTVSCROLL ? SB_VERT : SB_HORZ;
-    SCROLLBARINFO sbi;
-    ZeroMemory(&sbi, sizeof(sbi));
-    sbi.cbSize = sizeof(sbi);
-    if (!GetScrollBarInfo(hwnd, bar_id, &sbi)) return false;
-    POINT co = {0, 0};
-    ClientToScreen(hwnd, &co);
-    RECT bar = sbi.rcScrollBar;
-    OffsetRect(&bar, -co.x, -co.y);
-    RECT thumb;
-    if (sb == SB_VERT)
-        SetRect(&thumb, bar.left, bar.top + sbi.xyThumbTop, bar.right, bar.top + sbi.xyThumbBottom);
-    else
-        SetRect(&thumb, bar.left + sbi.xyThumbTop, bar.top, bar.left + sbi.xyThumbBottom, bar.bottom);
-    int b = sbi.dxyLineButton;
-    RECT track = bar;
-    if (sb == SB_VERT) { track.top += b; track.bottom -= b; }
-    else { track.left += b; track.right -= b; }
+    /* NC mouse messages carry screen coordinates; work in window coords. */
+    RECT wr;
+    if (!GetWindowRect(hwnd, &wr)) return false;
+    POINT pt = {GET_X_LPARAM(lp) - wr.left, GET_Y_LPARAM(lp) - wr.top};
+    RECT cr;
+    edit_client_win_rect(hwnd, &wr, &cr);
+    int W = wr.right - wr.left, H = wr.bottom - wr.top;
+    bool hitV = edit_wants_vscroll(hwnd) && pt.x >= cr.right && pt.x < W &&
+                pt.y >= cr.top && pt.y < cr.bottom;
+    bool hitH = edit_wants_hscroll(hwnd) && pt.y >= cr.bottom && pt.y < H &&
+                pt.x >= cr.left && pt.x < cr.right;
+    bool corner = edit_wants_vscroll(hwnd) && edit_wants_hscroll(hwnd) &&
+                  pt.x >= cr.right && pt.y >= cr.bottom;
+    if (!hitV && !hitH && !corner) return false;
+    int bar_id = (hitV || corner) ? OBJID_VSCROLL : OBJID_HSCROLL;
+    int sb = bar_id == OBJID_VSCROLL ? SB_VERT : SB_HORZ;
+    BarGeom gm;
+    edit_bar_geom(hwnd, bar_id, &cr, W, H, &gm);
     RECT a1, a2;
     if (sb == SB_VERT) {
-        SetRect(&a1, bar.left, bar.top, bar.right, bar.top + b);
-        SetRect(&a2, bar.left, bar.bottom - b, bar.right, bar.bottom);
+        SetRect(&a1, gm.bar.left, gm.bar.top, gm.bar.right, gm.bar.top + gm.btn);
+        SetRect(&a2, gm.bar.left, gm.bar.bottom - gm.btn, gm.bar.right, gm.bar.bottom);
     } else {
-        SetRect(&a1, bar.left, bar.top, bar.left + b, bar.bottom);
-        SetRect(&a2, bar.right - b, bar.top, bar.right, bar.bottom);
+        SetRect(&a1, gm.bar.left, gm.bar.top, gm.bar.left + gm.btn, gm.bar.bottom);
+        SetRect(&a2, gm.bar.right - gm.btn, gm.bar.top, gm.bar.right, gm.bar.bottom);
     }
-    POINT pt = {sp.x - co.x, sp.y - co.y};
     memset(&scroll_drag, 0, sizeof(scroll_drag));
     scroll_drag.hwnd = hwnd;
     scroll_drag.sb = sb;
-    scroll_drag.bar = bar;
-    scroll_drag.track = track;
-    scroll_drag.thumb = thumb;
+    scroll_drag.bar = gm.bar;
+    scroll_drag.track = gm.track;
+    scroll_drag.thumb = gm.thumb;
     int mp = sb == SB_VERT ? pt.y : pt.x;
     if (PtInRect(&a1, pt)) { scroll_drag.mode = 2; scroll_drag.dir = -1; }
     else if (PtInRect(&a2, pt)) { scroll_drag.mode = 2; scroll_drag.dir = 1; }
-    else if (PtInRect(&thumb, pt)) {
+    else if (PtInRect(&gm.thumb, pt)) {
         scroll_drag.mode = 0;
-        scroll_drag.grab = mp - (sb == SB_VERT ? thumb.top : thumb.left);
+        scroll_drag.grab = mp - (sb == SB_VERT ? gm.thumb.top : gm.thumb.left);
     } else {
         scroll_drag.mode = 1;
-        scroll_drag.dir = mp < (sb == SB_VERT ? thumb.top : thumb.left) ? -1 : 1;
+        scroll_drag.dir = mp < (sb == SB_VERT ? gm.thumb.top : gm.thumb.left) ? -1 : 1;
     }
     SetCapture(hwnd);
     SetCursor(LoadCursorW(NULL, (LPCWSTR)(INT_PTR)(sb == SB_VERT ? IDC_SIZENS : IDC_SIZEWE)));
@@ -580,30 +689,31 @@ static bool scrollbar_drag_begin(Gui *g, HWND hwnd, LPARAM lp) {
 
 static void scrollbar_drag_move(Gui *g, HWND hwnd, POINT sp) {
     if (scroll_drag.mode == 0) {
-        POINT co = {0, 0};
-        ClientToScreen(hwnd, &co);
-        POINT pt = {sp.x - co.x, sp.y - co.y};
+        RECT wr;
+        GetWindowRect(hwnd, &wr);
+        POINT pt = {sp.x - wr.left, sp.y - wr.top};
         bool vert = scroll_drag.sb == SB_VERT;
-        SCROLLINFO si;
-        si.cbSize = sizeof(si);
-        si.fMask = SIF_ALL;
-        if (GetScrollInfo(hwnd, scroll_drag.sb, &si)) {
-            int range = si.nMax - si.nMin + 1;
-            int native_movable = range - (int)si.nPage;
-            int track_len = vert ? scroll_drag.track.bottom - scroll_drag.track.top
-                                 : scroll_drag.track.right - scroll_drag.track.left;
-            int thumb_len = vert ? scroll_drag.thumb.bottom - scroll_drag.thumb.top
-                                 : scroll_drag.thumb.right - scroll_drag.thumb.left;
-            int movable = track_len - thumb_len;
-            if (native_movable > 0 && movable > 0) {
-                int mp = vert ? pt.y : pt.x;
-                int t0 = vert ? scroll_drag.track.top : scroll_drag.track.left;
-                int new_pos = si.nMin + (mp - t0 - scroll_drag.grab) * native_movable / movable;
-                int max_pos = si.nMax - (int)si.nPage;
-                if (new_pos < si.nMin) new_pos = si.nMin;
-                if (new_pos > max_pos) new_pos = max_pos;
-                drag_send_scroll(hwnd, scroll_drag.sb, SB_THUMBTRACK, new_pos);
-            }
+        int range, page;
+        if (vert) {
+            range = (int)SendMessageW(hwnd, EM_GETLINECOUNT, 0, 0);
+            page = edit_visible_lines(hwnd);
+        } else {
+            range = edit_max_line_len(hwnd);
+            page = edit_visible_chars(hwnd);
+        }
+        int native_movable = range - page;
+        int track_len = vert ? scroll_drag.track.bottom - scroll_drag.track.top
+                             : scroll_drag.track.right - scroll_drag.track.left;
+        int thumb_len = vert ? scroll_drag.thumb.bottom - scroll_drag.thumb.top
+                             : scroll_drag.thumb.right - scroll_drag.thumb.left;
+        int movable = track_len - thumb_len;
+        if (native_movable > 0 && movable > 0) {
+            int mp = vert ? pt.y : pt.x;
+            int t0 = vert ? scroll_drag.track.top : scroll_drag.track.left;
+            int new_pos = (mp - t0 - scroll_drag.grab) * native_movable / movable;
+            if (new_pos < 0) new_pos = 0;
+            if (new_pos > native_movable) new_pos = native_movable;
+            drag_send_scroll(hwnd, scroll_drag.sb, SB_THUMBTRACK, new_pos);
         }
     }
     SetCursor(LoadCursorW(NULL, (LPCWSTR)(INT_PTR)(scroll_drag.sb == SB_VERT ? IDC_SIZENS : IDC_SIZEWE)));
@@ -625,17 +735,39 @@ static void scrollbar_drag_end(Gui *g, HWND hwnd) {
     paint_dark_edit_nc(g, hwnd);
 }
 
-#define WM_EDIT_REPAINTNC (WM_USER + 0x777)
-
 static LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (!old_edit_proc) return DefWindowProcW(hwnd, msg, wp, lp);
     HWND root = GetAncestor(hwnd, GA_ROOT);
     Gui *g = root ? (Gui *)GetWindowLongPtrW(root, GWLP_USERDATA) : NULL;
-    if (msg == WM_EDIT_REPAINTNC) {
-        if (g && g->dark) paint_dark_edit_nc(g, hwnd);
-        return 0;
+    if (msg == WM_SETTEXT) edit_hpos = 0;
+    if (msg == WM_NCCALCSIZE && wp) {
+        /* Reserve NC space for the custom scrollbars. */
+        LRESULT r = CallWindowProcW(old_edit_proc, hwnd, msg, wp, lp);
+        NCCALCSIZE_PARAMS *p = (NCCALCSIZE_PARAMS *)lp;
+        if (edit_wants_vscroll(hwnd)) p->rgrc[0].right -= GetSystemMetrics(SM_CXVSCROLL);
+        if (edit_wants_hscroll(hwnd)) p->rgrc[0].bottom -= GetSystemMetrics(SM_CYHSCROLL);
+        return r;
     }
-    if (g && g->dark) {
+    if (msg == WM_NCHITTEST) {
+        RECT wr;
+        if (GetWindowRect(hwnd, &wr)) {
+            POINT pt = {GET_X_LPARAM(lp) - wr.left, GET_Y_LPARAM(lp) - wr.top};
+            RECT cr;
+            edit_client_win_rect(hwnd, &wr, &cr);
+            int W = wr.right - wr.left, H = wr.bottom - wr.top;
+            if (edit_wants_vscroll(hwnd) && pt.x >= cr.right && pt.x < W &&
+                pt.y >= cr.top && pt.y < cr.bottom)
+                return HTVSCROLL;
+            if (edit_wants_hscroll(hwnd) && pt.y >= cr.bottom && pt.y < H &&
+                pt.x >= cr.left && pt.x < cr.right)
+                return HTHSCROLL;
+            if (edit_wants_vscroll(hwnd) && edit_wants_hscroll(hwnd) &&
+                pt.x >= cr.right && pt.y >= cr.bottom)
+                return HTBOTTOMRIGHT;
+        }
+        return CallWindowProcW(old_edit_proc, hwnd, msg, wp, lp);
+    }
+    if (g) {
         if (msg == WM_NCLBUTTONDOWN && scrollbar_drag_begin(g, hwnd, lp)) return 0;
         if (scroll_drag.hwnd == hwnd) {
             if (msg == WM_NCMOUSEMOVE) {
@@ -673,25 +805,17 @@ static LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARA
             }
         }
         if (msg == WM_NCPAINT) {
-            /* Skip the original NC paint entirely: letting it run first would
-             * flash the light scrollbar/edge on screen before our repaint. */
+            /* Custom NC paint only (scrollbars have no native styles to draw). */
             paint_dark_edit_nc(g, hwnd);
             if (wp == 1 && lp) DeleteObject((HGDIOBJ)lp);
             return 0;
         }
     }
-    {
-        LRESULT r = CallWindowProcW(old_edit_proc, hwnd, msg, wp, lp);
-        /* The edit also draws its scrollbars during WM_PAINT and on
-         * WM_THEMECHANGED; repaint NC right after via a posted message so
-         * it lands in the same frame as the paint that drew light. */
-        if (g && g->dark && (msg == WM_PAINT || msg == WM_THEMECHANGED))
-            PostMessageW(hwnd, WM_EDIT_REPAINTNC, 0, 0);
-        return r;
-    }
+    return CallWindowProcW(old_edit_proc, hwnd, msg, wp, lp);
 }
 
 static HWND make_edit(HWND parent, int id, HFONT font, DWORD style, DWORD ex) {
+    style &= ~(WS_VSCROLL | WS_HSCROLL); /* custom scrollbars (see above) */
     HWND h = CreateWindowExW(ex, L"EDIT", L"",
                              WS_CHILD | WS_TABSTOP | WS_VISIBLE | WS_CLIPSIBLINGS | style,
                              0, 0, 0, 0, parent, (HMENU)(INT_PTR)id, g_hInstance, NULL);
@@ -1753,7 +1877,6 @@ int run_desktop(Manager *mgr, char *err, size_t errlen) {
      * edit (the Z-order default would pick the last created button). */
     SetFocus(g.apps_edit);
     SetTimer(hwnd, 1, 400, NULL);
-    HANDLE drag_thread = CreateThread(NULL, 0, drag_repaint_thread, &g, 0, NULL);
     poll_tick(&g);
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
@@ -1764,10 +1887,6 @@ int run_desktop(Manager *mgr, char *err, size_t errlen) {
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
-    }
-    if (drag_thread) {
-        WaitForSingleObject(drag_thread, INFINITE);
-        CloseHandle(drag_thread);
     }
     manager_reap_finished(mgr);
     char serr[1024];
