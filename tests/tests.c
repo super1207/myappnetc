@@ -109,6 +109,14 @@ static void test_validate_normalizes(void) {
           strcmp(c.apps.items[1], "C:\\Tools\\client.exe") == 0, "apps normalized wrong");
     CHECK(c.domains.len == 2 && strcmp(c.domains.items[0], "*.cdn.example.net") == 0 &&
           strcmp(c.domains.items[1], "api.example.com") == 0, "domains wrong: %zu", c.domains.len);
+    for (int i = 0; i < 100; i++) {
+        char *d = xasprintf("host%d.example.com", i);
+        sl_push_owned(&c.domains, d);
+        char *a = xasprintf("app%d.exe", i);
+        sl_push_owned(&c.apps, a);
+    }
+    CHECK(validate_user_config(&c, err, sizeof(err)) == 0, "many apps/domains rejected: %s", err);
+    CHECK(c.domains.len >= 100 && c.apps.len >= 100, "counts wrong %zu/%zu", c.domains.len, c.apps.len);
     user_config_free(&c);
 }
 

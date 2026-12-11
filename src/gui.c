@@ -832,6 +832,7 @@ static HWND make_edit(HWND parent, int id, HFONT font, DWORD style, DWORD ex) {
                              WS_CHILD | WS_TABSTOP | WS_VISIBLE | WS_CLIPSIBLINGS | style,
                              0, 0, 0, 0, parent, (HMENU)(INT_PTR)id, g_hInstance, NULL);
     if (h && font) SendMessageW(h, WM_SETFONT, (WPARAM)font, TRUE);
+    if (h) SendMessageW(h, EM_SETLIMITTEXT, 1000000, 0);
     theme_set_explorer(h);
     if (h) {
         WNDPROC prev = (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)edit_subclass_proc);

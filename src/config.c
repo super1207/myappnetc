@@ -81,10 +81,6 @@ int validate_user_config(UserConfig *cfg, char *err, size_t errlen) {
             return -1;
         }
     }
-    if (cfg->domains.len > 32) {
-        set_err(err, errlen, "域名列表最多支持 32 项");
-        return -1;
-    }
     for (size_t i = 0; i < cfg->domains.len; i++) {
         char derr[512];
         char *nd = normalize_domain(cfg->domains.items[i], derr, sizeof(derr));
