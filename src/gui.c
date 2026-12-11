@@ -633,9 +633,14 @@ static LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARA
             }
         }
     }
-    LRESULT r = CallWindowProcW(old_edit_proc, hwnd, msg, wp, lp);
-    if (g && g->dark && msg == WM_NCPAINT) paint_dark_edit_nc(g, hwnd);
-    return r;
+    if (g && g->dark && msg == WM_NCPAINT) {
+        /* Skip the original NC paint entirely: letting it run first would
+         * flash the light scrollbar/edge on screen before our repaint. */
+        paint_dark_edit_nc(g, hwnd);
+        if (wp == 1 && lp) DeleteObject((HGDIOBJ)lp);
+        return 0;
+    }
+    return CallWindowProcW(old_edit_proc, hwnd, msg, wp, lp);
 }
 
 static HWND make_edit(HWND parent, int id, HFONT font, DWORD style, DWORD ex) {
