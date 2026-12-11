@@ -25,6 +25,7 @@ extern HINSTANCE g_hInstance;
 #define IDC_START_BUTTON 1008
 #define IDC_LOGS_EDIT 1010
 #define IDC_STATUS_STATIC 1012   /* inner STATIC of status label */
+#define IDC_STATUS_TICK_STATIC 1019
 #define IDC_TITLE_STATIC 1013
 #define IDC_SUBTITLE_STATIC 1014
 #define IDC_CONFIG_STATIC 1016
@@ -140,6 +141,7 @@ typedef struct {
     HWND hwnd;
     /* real controls */
     HWND status_static;
+    HWND status_tick_static;
     HWND apps_edit;
     HWND socks_edit;
     HWND domains_edit;
@@ -181,6 +183,7 @@ typedef struct {
     HFONT font_title;
     HFONT font_small;
     HFONT font_status;
+    HFONT font_tick;
     HBRUSH bg_brush;
     COLORREF status_color;
     bool exiting;
@@ -480,7 +483,7 @@ static char *join_logs_utf8(const StrList *logs) {
 static void refresh_state_ui(Gui *g, const ManagerState *state) {
     const char *status_str = manager_status_string(state->status);
     char *label = status_label_text(status_str);
-    char *full = xasprintf("状态：%s", label);
+    char *full = xasprintf("%s", label);
     free(label);
     COLORREF color = RGB(0x6B, 0x77, 0x88);
     switch (state->status) {
@@ -498,11 +501,13 @@ static void refresh_state_ui(Gui *g, const ManagerState *state) {
         size_t pl = strlen(prefix);
         if (strncmp(loc, prefix, pl) == 0) rest = loc + pl;
         free(full);
-        full = xasprintf("状态：错误 - %s", rest);
+        full = xasprintf("错误 - %s", rest);
         free(loc);
     }
     set_text_utf8(g->status_static, full);
     free(full);
+    set_text_utf8(g->status_tick_static, state->status == MGR_ERROR ? "✗" : "✓");
+    InvalidateRect(g->status_tick_static, NULL, TRUE);
     bool active = state->status == MGR_RUNNING || state->status == MGR_STARTING || state->status == MGR_STOPPING;
     set_text_utf8(g->start_button, active ? "停止代理" : "启动代理");
     EnableWindow(g->start_button, state->status != MGR_STOPPING);
@@ -582,7 +587,10 @@ static WLItem *build_layout_tree(Gui *g) {
     wl_bind(subtitle, g->subtitle_static);
     wl_item_add(titlebox, subtitle);
     wl_item_add(header, titlebox);
-    WLItem *status = wl_static(L"状态：已停止", g->font_status, ALIGN_H_FAR_V_CENTER, dpi);
+    WLItem *tick = wl_static(L"✓", g->font_tick, ALIGN_H_FAR_V_CENTER, dpi);
+    wl_bind(tick, g->status_tick_static);
+    wl_item_add(header, tick);
+    WLItem *status = wl_static(L"已停止", g->font_status, ALIGN_H_FAR_V_CENTER, dpi);
     wl_bind(status, g->status_static);
     wl_item_add(header, status);
     wl_item_add(root, header);
@@ -774,7 +782,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
         }
         SetBkMode(hdc, TRANSPARENT);
-        if (id == IDC_STATUS_STATIC) SetTextColor(hdc, g->status_color);
+        if (id == IDC_STATUS_STATIC || id == IDC_STATUS_TICK_STATIC) SetTextColor(hdc, g->status_color);
         else if (id == IDC_TITLE_STATIC) SetTextColor(hdc, RGB(0x1D, 0x27, 0x35));
         else if (id == IDC_CONFIG_STATIC) SetTextColor(hdc, RGB(0x8A, 0x96, 0xA6));
         else if (id == IDC_SUBTITLE_STATIC || id == IDC_APPS_HINT_STATIC ||
@@ -886,7 +894,8 @@ static bool create_controls(Gui *g, const ManagerState *initial, char *err, size
                                      (HMENU)(INT_PTR)IDC_ICON_STATIC, g_hInstance, g);
     g->title_static = make_static(g->title_composite, IDC_TITLE_STATIC, L"MyAppNet", g->font_title, 0);
     g->subtitle_static = make_static(g->title_composite, IDC_SUBTITLE_STATIC, L"按应用与域名转发 TCP 流量", g->font_normal, 0);
-    g->status_static = make_static(g->header_composite, IDC_STATUS_STATIC, L"状态：已停止", g->font_status, SS_RIGHT);
+    g->status_static = make_static(g->header_composite, IDC_STATUS_STATIC, L"已停止", g->font_status, SS_RIGHT);
+    g->status_tick_static = make_static(g->header_composite, IDC_STATUS_TICK_STATIC, L"✓", g->font_tick, SS_CENTER);
     g->separator = make_container(g->root_composite, IDC_SEPARATOR);
 
     g->apps_groupbox = make_groupbox(g->root_composite, IDC_APPS_GROUPBOX, L"应用程序", g->font_bold, &g->apps_groupbox_btn);
@@ -1101,6 +1110,7 @@ int run_desktop(Manager *mgr, char *err, size_t errlen) {
     g.font_title = make_font(L"Microsoft YaHei UI", 16, true, g.dpi);
     g.font_small = make_font(L"Microsoft YaHei UI", 8, false, g.dpi);
     g.font_status = make_font(L"Microsoft YaHei UI", 10, true, g.dpi);
+    g.font_tick = make_font(L"Microsoft YaHei UI", 20, true, g.dpi);
     g.bg_brush = CreateSolidBrush(RGB(0xF4, 0xF6, 0xFA));
     DWORD win_style = WS_OVERLAPPEDWINDOW | WS_CLIPSIBLINGS;
     DWORD win_exstyle = WS_EX_CONTROLPARENT;
@@ -1204,6 +1214,7 @@ int run_desktop(Manager *mgr, char *err, size_t errlen) {
     if (g.font_title) DeleteObject(g.font_title);
     if (g.font_small) DeleteObject(g.font_small);
     if (g.font_status) DeleteObject(g.font_status);
+    if (g.font_tick) DeleteObject(g.font_tick);
     if (g.bg_brush) DeleteObject(g.bg_brush);
     if (g.app_icon_small && g.app_icon_small != g.app_icon &&
         g.app_icon_small != g.app_icon_large)
