@@ -24,6 +24,7 @@ extern HINSTANCE g_hInstance;
 #define IDC_DOMAINS_EDIT 1006
 #define IDC_SAVE_BUTTON 1007
 #define IDC_START_BUTTON 1008
+#define IDC_THEME_BUTTON 1009
 #define IDC_LOGS_EDIT 1010
 #define IDC_STATUS_STATIC 1012   /* inner STATIC of status label */
 #define IDC_STATUS_TICK_STATIC 1019
@@ -56,6 +57,7 @@ extern HINSTANCE g_hInstance;
 #define ID_TRAY_OPEN 4001
 #define ID_TRAY_TOGGLE 4002
 #define ID_TRAY_EXIT 4003
+#define ID_TRAY_THEME 4004
 
 char *status_label_text(const char *status) {
     if (strcmp(status, "starting") == 0) return xstrdup("正在启动");
@@ -151,6 +153,7 @@ typedef struct {
     HWND start_button;
     HWND choose_button;
     HWND save_button;
+    HWND theme_button;
     HWND title_static;
     HWND subtitle_static;
     HWND credit_static;
@@ -188,7 +191,11 @@ typedef struct {
     HFONT font_status;
     HFONT font_tick;
     HFONT font_link;
-    HBRUSH bg_brush;
+    HBRUSH bg_light;
+    HBRUSH bg_dark;
+    HBRUSH surface_dark;
+    HBRUSH btn_dark;
+    bool dark;
     COLORREF status_color;
     bool exiting;
     bool tray_added;
@@ -197,6 +204,42 @@ typedef struct {
     int dpi;
     WLItem *layout_root;
 } Gui;
+
+/* ---- light/dark theme (persisted in HKCU\Software\MyAppNet) ---- */
+static HBRUSH theme_bg_brush(const Gui *g) {
+    return (g && g->dark) ? g->bg_dark : (g ? g->bg_light : NULL);
+}
+
+static bool theme_load_dark(void) {
+    DWORD v = 0, sz = sizeof(v);
+    LONG rc = RegGetValueW(HKEY_CURRENT_USER, L"Software\\MyAppNet", L"Theme",
+                           RRF_RT_REG_DWORD, NULL, &v, &sz);
+    return rc == ERROR_SUCCESS && v != 0;
+}
+
+static void theme_save_dark(bool dark) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\MyAppNet", 0, NULL, 0,
+                        KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
+        DWORD v = dark ? 1 : 0;
+        RegSetValueExW(k, L"Theme", 0, REG_DWORD, (const BYTE *)&v, sizeof(v));
+        RegCloseKey(k);
+    }
+}
+
+static void theme_apply_titlebar(Gui *g) {
+    if (!g || !g->hwnd) return;
+    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    if (!dwm) return;
+    typedef HRESULT (WINAPI *DwmSetWindowAttributeFn)(HWND, DWORD, LPCVOID, DWORD);
+    DwmSetWindowAttributeFn fn =
+        (DwmSetWindowAttributeFn)GetProcAddress(dwm, "DwmSetWindowAttribute");
+    if (fn) {
+        BOOL v = g->dark ? TRUE : FALSE;
+        fn(g->hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &v, sizeof(v));
+    }
+    FreeLibrary(dwm);
+}
 
 static WCHAR *get_text_wide(HWND h) {
     int len = GetWindowTextLengthW(h);
@@ -244,16 +287,17 @@ static LRESULT CALLBACK container_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
     Gui *g = (Gui *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     switch (msg) {
     case WM_ERASEBKGND:
-        if (g && g->bg_brush) {
+        if (g && theme_bg_brush(g)) {
             RECT rc;
             GetClientRect(hwnd, &rc);
-            FillRect((HDC)wp, &rc, g->bg_brush);
+            FillRect((HDC)wp, &rc, theme_bg_brush(g));
             return 1;
         }
         break;
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLORBTN:
     case WM_CTLCOLOREDIT:
+    case WM_DRAWITEM:
         return window_proc(hwnd, msg, wp, lp);
     case WM_COMMAND:
     case WM_NOTIFY:
@@ -295,11 +339,24 @@ static HWND make_static(HWND parent, int id, const WCHAR *text, HFONT font, DWOR
     return h;
 }
 
+/* Classic (non-themed) buttons/groupboxes honor WM_CTLCOLORBTN colors, so
+ * the light/dark themes can recolor them; themed drawing would stay light. */
+static void disable_visual_style(HWND h) {
+    if (!h) return;
+    HMODULE ux = LoadLibraryW(L"uxtheme.dll");
+    if (!ux) return;
+    typedef HRESULT (WINAPI *SetWindowThemeFn)(HWND, LPCWSTR, LPCWSTR);
+    SetWindowThemeFn fn = (SetWindowThemeFn)GetProcAddress(ux, "SetWindowTheme");
+    if (fn) fn(h, L"", NULL);
+    FreeLibrary(ux);
+}
+
 static HWND make_button(HWND parent, int id, const WCHAR *text, HFONT font) {
     HWND h = CreateWindowExW(0, L"BUTTON", text,
-                             WS_CHILD | WS_TABSTOP | WS_VISIBLE | WS_CLIPSIBLINGS | BS_PUSHBUTTON,
+                             WS_CHILD | WS_TABSTOP | WS_VISIBLE | WS_CLIPSIBLINGS | BS_PUSHBUTTON | BS_OWNERDRAW,
                              0, 0, 0, 0, parent, (HMENU)(INT_PTR)id, g_hInstance, NULL);
     if (h && font) SendMessageW(h, WM_SETFONT, (WPARAM)font, TRUE);
+    disable_visual_style(h);
     return h;
 }
 
@@ -314,7 +371,7 @@ static HWND make_edit(HWND parent, int id, HFONT font, DWORD style, DWORD ex) {
 /* Walk groupbox: wrapper window + inner BS_GROUPBOX BUTTON (id 1). */
 static HWND make_groupbox(HWND parent, int id, const WCHAR *title, HFONT font, HWND *out_button) {
     HWND wrapper = make_container(parent, id);
-    HWND btn = CreateWindowExW(0, L"BUTTON", title, WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+    HWND btn = CreateWindowExW(0, L"STATIC", title, WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
                                0, 0, 80, 24, wrapper, (HMENU)(INT_PTR)1, g_hInstance, NULL);
     /* Child windows are inserted at the bottom of the Z order by default, so
      * this frame button (created first) would otherwise cover the groupbox's
@@ -322,6 +379,7 @@ static HWND make_groupbox(HWND parent, int id, const WCHAR *title, HFONT font, H
     if (btn) SetWindowPos(btn, HWND_BOTTOM, 0, 0, 0, 0,
                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     if (btn && font) SendMessageW(btn, WM_SETFONT, (WPARAM)font, TRUE);
+    disable_visual_style(btn);
     if (out_button) *out_button = btn;
     return wrapper;
 }
@@ -343,7 +401,7 @@ static LRESULT CALLBACK icon_view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         HDC hdc = BeginPaint(hwnd, &ps);
         RECT rc;
         GetClientRect(hwnd, &rc);
-        if (g && g->bg_brush) FillRect(hdc, &rc, g->bg_brush);
+        if (g && theme_bg_brush(g)) FillRect(hdc, &rc, theme_bg_brush(g));
         if (g && g->app_icon_large) {
             int w = rc.right - rc.left;
             int h = rc.bottom - rc.top;
@@ -534,12 +592,12 @@ static void refresh_state_ui(Gui *g, const ManagerState *state) {
     char *label = status_label_text(status_str);
     char *full = xasprintf("%s", label);
     free(label);
-    COLORREF color = RGB(0x6B, 0x77, 0x88);
+    COLORREF color = g->dark ? RGB(0x9A, 0xA5, 0xB5) : RGB(0x6B, 0x77, 0x88);
     switch (state->status) {
-    case MGR_RUNNING: color = RGB(0x1E, 0x8E, 0x5E); break;
+    case MGR_RUNNING: color = g->dark ? RGB(0x35, 0xC8, 0x7A) : RGB(0x1E, 0x8E, 0x5E); break;
     case MGR_STARTING:
-    case MGR_STOPPING: color = RGB(0xB2, 0x6A, 0x00); break;
-    case MGR_ERROR: color = RGB(0xC0, 0x39, 0x2B); break;
+    case MGR_STOPPING: color = g->dark ? RGB(0xE0, 0xA8, 0x3E) : RGB(0xB2, 0x6A, 0x00); break;
+    case MGR_ERROR: color = g->dark ? RGB(0xF0, 0x6A, 0x5E) : RGB(0xC0, 0x39, 0x2B); break;
     default: break;
     }
     g->status_color = color;
@@ -560,6 +618,7 @@ static void refresh_state_ui(Gui *g, const ManagerState *state) {
     position_status_tick(g);
     bool active = state->status == MGR_RUNNING || state->status == MGR_STARTING || state->status == MGR_STOPPING;
     set_text_utf8(g->start_button, active ? "停止代理" : "启动代理");
+    if (g->theme_button) set_text_utf8(g->theme_button, g->dark ? "浅色模式" : "深色模式");
     EnableWindow(g->start_button, state->status != MGR_STOPPING);
     InvalidateRect(g->status_static, NULL, TRUE);
     if (g->tray_added) {
@@ -569,6 +628,18 @@ static void refresh_state_ui(Gui *g, const ManagerState *state) {
         tray_set_tip(g, tip);
         free(tip);
     }
+}
+
+static void do_toggle_theme(Gui *g) {
+    g->dark = !g->dark;
+    theme_save_dark(g->dark);
+    theme_apply_titlebar(g);
+    ManagerState state;
+    manager_state(g->mgr, &state);
+    refresh_state_ui(g, &state);
+    manager_state_free(&state);
+    RedrawWindow(g->hwnd, NULL, NULL,
+                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
 static void poll_tick(Gui *g) {
@@ -718,6 +789,11 @@ static WLItem *build_layout_tree(Gui *g) {
     wl_button_measure(start, g->start_button);
     wl_bind(start, g->start_button);
     wl_item_add(buttons, start);
+    WLItem *theme = wl_button(L"深色模式", g->font_bold, dpi);
+    theme->min_size = wlsize(wl_int_from_96dpi(108, dpi), wl_int_from_96dpi(32, dpi));
+    wl_button_measure(theme, g->theme_button);
+    wl_bind(theme, g->theme_button);
+    wl_item_add(buttons, theme);
     wl_item_add(root, buttons);
 
     /* logs groupbox: VBox with default spacing 6 */
@@ -770,6 +846,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g = (Gui *)cs->lpCreateParams;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)g);
         g->hwnd = hwnd;
+        theme_apply_titlebar(g);
         return 0;
     }
     case WM_GETMINMAXINFO: {
@@ -812,10 +889,10 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g && wp != SIZE_MINIMIZED && g->layout_root) do_layout(g);
         return 0;
     case WM_ERASEBKGND:
-        if (g && g->bg_brush) {
+        if (g && theme_bg_brush(g)) {
             RECT rc;
             GetClientRect(hwnd, &rc);
-            FillRect((HDC)wp, &rc, g->bg_brush);
+            FillRect((HDC)wp, &rc, theme_bg_brush(g));
             return 1;
         }
         break;
@@ -829,19 +906,75 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         WCHAR cls[16];
         GetClassNameW(ctrl, cls, ARRAYSIZE(cls));
         if (lstrcmpiW(cls, L"Edit") == 0) {
+            if (g->dark) {
+                SetBkColor(hdc, RGB(0x2A, 0x2F, 0x38));
+                SetTextColor(hdc, RGB(0xE8, 0xEA, 0xEF));
+                return (LRESULT)g->surface_dark;
+            }
             SetBkColor(hdc, GetSysColor(COLOR_BTNFACE));
             return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
         }
         SetBkMode(hdc, TRANSPARENT);
         if (id == IDC_STATUS_STATIC || id == IDC_STATUS_TICK_STATIC) SetTextColor(hdc, g->status_color);
-        else if (id == IDC_TITLE_STATIC) SetTextColor(hdc, RGB(0x1D, 0x27, 0x35));
-        else if (id == IDC_CREDIT_STATIC) SetTextColor(hdc, RGB(0x1A, 0x6F, 0xC9));
-        else if (id == IDC_CONFIG_STATIC) SetTextColor(hdc, RGB(0x8A, 0x96, 0xA6));
+        else if (id == IDC_TITLE_STATIC)
+            SetTextColor(hdc, g->dark ? RGB(0xEE, 0xF1, 0xF5) : RGB(0x1D, 0x27, 0x35));
+        else if (id == IDC_CREDIT_STATIC)
+            SetTextColor(hdc, g->dark ? RGB(0x5B, 0xA8, 0xFF) : RGB(0x1A, 0x6F, 0xC9));
+        else if (id == IDC_CONFIG_STATIC)
+            SetTextColor(hdc, g->dark ? RGB(0xA8, 0xB3, 0xC5) : RGB(0x8A, 0x96, 0xA6));
         else if (id == IDC_SUBTITLE_STATIC || id == IDC_APPS_HINT_STATIC ||
                  id == IDC_DOMAINS_HINT_STATIC)
-            SetTextColor(hdc, RGB(0x76, 0x83, 0x95));
-        else SetTextColor(hdc, RGB(0, 0, 0));
-        return (LRESULT)g->bg_brush;
+            SetTextColor(hdc, g->dark ? RGB(0x9A, 0xA5, 0xB5) : RGB(0x76, 0x83, 0x95));
+        else SetTextColor(hdc, g->dark ? RGB(0xE8, 0xEA, 0xEF) : RGB(0, 0, 0));
+        return (LRESULT)theme_bg_brush(g);
+    }
+    case WM_DRAWITEM: {
+        if (!g) break;
+        DRAWITEMSTRUCT *dis = (DRAWITEMSTRUCT *)lp;
+        if (dis->CtlType != ODT_BUTTON && dis->CtlType != ODT_STATIC) break;
+        HWND ctrl = dis->hwndItem;
+        HDC hdc = dis->hDC;
+        RECT rc = dis->rcItem;
+        HFONT f = (HFONT)SendMessageW(ctrl, WM_GETFONT, 0, 0);
+        HGDIOBJ oldf = f ? SelectObject(hdc, f) : NULL;
+        WCHAR buf[128];
+        buf[0] = 0;
+        GetWindowTextW(ctrl, buf, ARRAYSIZE(buf));
+        SetBkMode(hdc, TRANSPARENT);
+        if (dis->CtlType == ODT_STATIC && dis->CtlID == 1) {
+            HBRUSH bg = theme_bg_brush(g);
+            SIZE ts = {0, 0};
+            if (buf[0]) GetTextExtentPoint32W(hdc, buf, (int)wcslen(buf), &ts);
+            RECT fr = rc;
+            fr.top += ts.cy / 2;
+            HBRUSH border = CreateSolidBrush(g->dark ? RGB(0x4A, 0x52, 0x61) : RGB(0xB5, 0xB5, 0xB5));
+            FrameRect(hdc, &fr, border);
+            DeleteObject(border);
+            RECT tr = {rc.left + 8, rc.top, rc.left + 8 + ts.cx + 4, rc.top + ts.cy};
+            FillRect(hdc, &tr, bg);
+            SetTextColor(hdc, g->dark ? RGB(0xE8, 0xEA, 0xEF) : RGB(0, 0, 0));
+            DrawTextW(hdc, buf, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        } else {
+            HBRUSH facebr = g->dark ? g->btn_dark : GetSysColorBrush(COLOR_BTNFACE);
+            COLORREF textc = g->dark ? RGB(0xE8, 0xEA, 0xEF) : GetSysColor(COLOR_BTNTEXT);
+            if (dis->itemState & ODS_DISABLED)
+                textc = g->dark ? RGB(0x77, 0x82, 0x90) : GetSysColor(COLOR_GRAYTEXT);
+            FillRect(hdc, &rc, facebr);
+            HBRUSH border = CreateSolidBrush(g->dark ? RGB(0x4A, 0x52, 0x61) : RGB(0xAD, 0xAD, 0xAD));
+            FrameRect(hdc, &rc, border);
+            DeleteObject(border);
+            RECT tr = rc;
+            if (dis->itemState & ODS_SELECTED) OffsetRect(&tr, 1, 1);
+            SetTextColor(hdc, textc);
+            DrawTextW(hdc, buf, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            if (dis->itemState & ODS_FOCUS) {
+                RECT fr2 = rc;
+                InflateRect(&fr2, -3, -3);
+                DrawFocusRect(hdc, &fr2);
+            }
+        }
+        if (oldf) SelectObject(hdc, oldf);
+        return TRUE;
     }
     case WM_CTLCOLORBTN:
         if (g) {
@@ -849,12 +982,25 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
              * control then uses the system button face for the area around
              * the themed face (top/bottom 2-3 px). Match that exactly. */
             HDC hdc = (HDC)wp;
+            if (g->dark) {
+                SetBkColor(hdc, RGB(0x33, 0x39, 0x45));
+                SetTextColor(hdc, RGB(0xE8, 0xEA, 0xEF));
+                return (LRESULT)g->btn_dark;
+            }
             SetBkColor(hdc, GetSysColor(COLOR_BTNFACE));
             return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
     case WM_CTLCOLOREDIT:
-        if (g) return (LRESULT)GetStockObject(WHITE_BRUSH);
+        if (g) {
+            if (g->dark) {
+                HDC hdc = (HDC)wp;
+                SetBkColor(hdc, RGB(0x2A, 0x2F, 0x38));
+                SetTextColor(hdc, RGB(0xE8, 0xEA, 0xEF));
+                return (LRESULT)g->surface_dark;
+            }
+            return (LRESULT)GetStockObject(WHITE_BRUSH);
+        }
         return DefWindowProcW(hwnd, msg, wp, lp);
     case WM_COMMAND: {
         if (!g) break;
@@ -862,6 +1008,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == IDC_SAVE_BUTTON) do_save(g);
         else if (id == IDC_START_BUTTON) do_start_stop(g);
         else if (id == IDC_CHOOSE_EXE) do_choose_exe(g);
+        else if (id == IDC_THEME_BUTTON) do_toggle_theme(g);
+        else if (id == ID_TRAY_THEME) do_toggle_theme(g);
         else if (id == IDC_CREDIT_STATIC && HIWORD(wp) == STN_CLICKED)
             ShellExecuteW(g->hwnd, L"open", L"https://github.com/super1207/myappnetc", NULL, NULL, SW_SHOWNORMAL);
         else if (id == ID_TRAY_OPEN) restore_window(g);
@@ -888,6 +1036,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             WCHAR *tw = utf8_to_wide(toggle);
             AppendMenuW(menu, MF_STRING, ID_TRAY_TOGGLE, tw);
             free(tw);
+            AppendMenuW(menu, MF_STRING, ID_TRAY_THEME, g->dark ? L"浅色模式" : L"深色模式");
             AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"退出");
             POINT pt;
             GetCursorPos(&pt);
@@ -982,6 +1131,7 @@ static bool create_controls(Gui *g, const ManagerState *initial, char *err, size
     g->buttons_row = make_container(g->root_composite, IDC_BUTTONS_ROW);
     g->save_button = make_button(g->buttons_row, IDC_SAVE_BUTTON, L"保存配置", g->font_bold);
     g->start_button = make_button(g->buttons_row, IDC_START_BUTTON, L"启动代理", g->font_bold);
+    g->theme_button = make_button(g->buttons_row, IDC_THEME_BUTTON, L"深色模式", g->font_bold);
 
     g->logs_groupbox = make_groupbox(g->root_composite, IDC_LOGS_GROUPBOX, L"运行日志", g->font_bold, &g->logs_groupbox_btn);
     g->logs_composite = make_container(g->logs_groupbox, IDC_LOGS_COMPOSITE);
@@ -1175,7 +1325,11 @@ int run_desktop(Manager *mgr, char *err, size_t errlen) {
             if (link) g.font_link = link;
         }
     }
-    g.bg_brush = CreateSolidBrush(RGB(0xF4, 0xF6, 0xFA));
+    g.bg_light = CreateSolidBrush(RGB(0xF4, 0xF6, 0xFA));
+    g.bg_dark = CreateSolidBrush(RGB(0x1E, 0x22, 0x28));
+    g.surface_dark = CreateSolidBrush(RGB(0x2A, 0x2F, 0x38));
+    g.btn_dark = CreateSolidBrush(RGB(0x33, 0x39, 0x45));
+    g.dark = theme_load_dark();
     DWORD win_style = WS_OVERLAPPEDWINDOW | WS_CLIPSIBLINGS;
     DWORD win_exstyle = WS_EX_CONTROLPARENT;
     /* Walk's declarative Size is the *outer* window size. The layout's
@@ -1280,7 +1434,10 @@ int run_desktop(Manager *mgr, char *err, size_t errlen) {
     if (g.font_status) DeleteObject(g.font_status);
     if (g.font_tick) DeleteObject(g.font_tick);
     if (g.font_link && g.font_link != g.font_small) DeleteObject(g.font_link);
-    if (g.bg_brush) DeleteObject(g.bg_brush);
+    if (g.bg_light) DeleteObject(g.bg_light);
+    if (g.bg_dark) DeleteObject(g.bg_dark);
+    if (g.surface_dark) DeleteObject(g.surface_dark);
+    if (g.btn_dark) DeleteObject(g.btn_dark);
     if (g.app_icon_small && g.app_icon_small != g.app_icon &&
         g.app_icon_small != g.app_icon_large)
         DestroyIcon(g.app_icon_small);
