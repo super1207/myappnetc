@@ -1,0 +1,12 @@
+#include <windows.h>
+
+#define IDI_APPICON_RES 1
+#define IDR_WINDIVERT_DLL_ID 201
+#define IDR_WINDIVERT_SYS_ID 202
+
+IDI_APPICON_RES ICON "assets\\myappnet.ico"
+
+1 RT_MANIFEST "myappnet.exe.manifest"
+
+IDR_WINDIVERT_DLL_ID RCDATA "binaries\\WinDivert.dll"
+IDR_WINDIVERT_SYS_ID RCDATA "binaries\\WinDivert64.sys"

@@ -1,0 +1,196 @@
+#include "divert_owner.h"
+#include <string.h>
+#include <stdio.h>
+
+/* ---- findOwner (pure) ---- */
+static uint16_t be16(const uint8_t *p) { return (uint16_t)((p[0] << 8) | p[1]); }
+static uint32_t le32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+
+int divert_find_owner(const uint8_t *table, size_t len, int row_size,
+                      const DivertTuple *key, uint32_t *pid_out, char *err, size_t errlen) {
+    if (len < 4 || (row_size != 24 && row_size != 56)) {
+        set_err(err, errlen, "invalid TCP owner table");
+        return -1;
+    }
+    uint32_t count = le32(table);
+    if ((uint64_t)count > (len - 4) / (size_t)row_size) {
+        set_err(err, errlen, "truncated TCP owner table");
+        return -1;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *row = table + 4 + (size_t)i * (size_t)row_size;
+        int la = 4, ra = 12, lp = 8, rp = 16, pid_off = 20, width = 4;
+        if (row_size == 56) { la = 0; ra = 24; lp = 20; rp = 44; pid_off = 52; width = 16; }
+        IpAddr l, r;
+        if (width == 4) { l = ip_from_v4(row + la); r = ip_from_v4(row + ra); }
+        else { l = ip_from_v6(row + la); r = ip_from_v6(row + ra); }
+        if (ip_equal(&l, &key->local.addr) && ip_equal(&r, &key->remote.addr) &&
+            be16(row + lp) == key->local.port && be16(row + rp) == key->remote.port) {
+            uint32_t owner = le32(row + pid_off);
+            if (owner != 0) { *pid_out = owner; return 0; }
+        }
+    }
+    char ls[160], rs[160];
+    addrport_format(&key->local, ls, sizeof(ls));
+    addrport_format(&key->remote, rs, sizeof(rs));
+    set_err(err, errlen, "TCP owner not available for %s -> %s", ls, rs);
+    return -1;
+}
+
+/* ---- connectionOwner via GetExtendedTcpTable ---- */
+typedef DWORD(WINAPI *PFN_GetExtendedTcpTable)(void *, DWORD *, BOOL, ULONG, int, ULONG);
+
+/* AF_INET=2, AF_INET6=23, TCP_TABLE_OWNER_PID_ALL=5 */
+static int connection_owner(const DivertTuple *key, uint32_t *pid_out, char *err, size_t errlen) {
+    static PFN_GetExtendedTcpTable get_table = NULL;
+    if (!get_table) {
+        HMODULE lib = LoadLibraryA("iphlpapi.dll");
+        if (!lib) { set_err_win32(err, errlen, "", GetLastError()); return -1; }
+        get_table = (PFN_GetExtendedTcpTable)(void *)GetProcAddress(lib, "GetExtendedTcpTable");
+        if (!get_table) { set_err(err, errlen, "GetExtendedTcpTable unavailable"); return -1; }
+    }
+    ULONG family = key->local.addr.family == 6 ? 23 : 2;
+    int row_size = key->local.addr.family == 6 ? 56 : 24;
+    DWORD size = 0;
+    DWORD r = get_table(NULL, &size, FALSE, family, 5, 0);
+    if (r != ERROR_INSUFFICIENT_BUFFER && r != 0) {
+        set_err_win32(err, errlen, "", r);
+        return -1;
+    }
+    for (int attempt = 0; attempt < 4; attempt++) {
+        if (size < 4 || size > 64u * 1024 * 1024) {
+            set_err(err, errlen, "invalid TCP owner table size %lu", size);
+            return -1;
+        }
+        uint8_t *buf = xmalloc(size);
+        r = get_table(buf, &size, FALSE, family, 5, 0);
+        if (r == ERROR_INSUFFICIENT_BUFFER) { free(buf); continue; }
+        if (r != 0) {
+            set_err_win32(err, errlen, "", r);
+            free(buf);
+            return -1;
+        }
+        int rc = divert_find_owner(buf, size, row_size, key, pid_out, err, errlen);
+        free(buf);
+        return rc;
+    }
+    set_err(err, errlen, "TCP owner table changed repeatedly");
+    return -1;
+}
+
+/* ---- processMatcher ---- */
+typedef struct {
+    uint32_t pid;
+    HANDLE handle;
+    char *path;      /* UTF-8 */
+    int64_t expires_ms;
+    bool used;
+} CacheEntry;
+
+struct DivertProcessMatcher {
+    CRITICAL_SECTION mu;
+    DivertSelectRouteFn select_route;
+    void *select_ctx;
+    uint32_t self_pid;
+    CacheEntry cache[256];
+    size_t cache_len;
+};
+
+DivertProcessMatcher *divert_matcher_new(DivertSelectRouteFn select_route, void *select_ctx) {
+    DivertProcessMatcher *m = xmalloc(sizeof(*m));
+    memset(m, 0, sizeof(*m));
+    InitializeCriticalSection(&m->mu);
+    m->select_route = select_route;
+    m->select_ctx = select_ctx;
+    m->self_pid = GetCurrentProcessId();
+    return m;
+}
+
+static void cache_drop_all(DivertProcessMatcher *m) {
+    for (size_t i = 0; i < m->cache_len; i++) {
+        CloseHandle(m->cache[i].handle);
+        free(m->cache[i].path);
+    }
+    m->cache_len = 0;
+}
+void divert_matcher_free(DivertProcessMatcher *m) {
+    if (!m) return;
+    cache_drop_all(m);
+    DeleteCriticalSection(&m->mu);
+    free(m);
+}
+
+/* The returned route string is owned by the caller (matches may run
+ * concurrently, so a shared scratch buffer would be overwritten/freed). */
+int divert_matcher_matches(DivertProcessMatcher *m, const DivertTuple *key,
+                           char **route_out, char *err, size_t errlen) {
+    *route_out = NULL;
+    uint32_t pid = 0;
+    if (connection_owner(key, &pid, err, errlen) != 0) return -1;
+    if (pid == m->self_pid) {
+        *route_out = xstrdup("");
+        return 0;
+    }
+    EnterCriticalSection(&m->mu);
+    int64_t now = now_ms();
+    for (size_t i = 0; i < m->cache_len; i++) {
+        CacheEntry *e = &m->cache[i];
+        if (e->pid != pid) continue;
+        DWORD st = WaitForSingleObject(e->handle, 0);
+        if (st == WAIT_TIMEOUT && now < e->expires_ms) {
+            const char *route = m->select_route(m->select_ctx, e->path, &key->remote);
+            *route_out = xstrdup(route ? route : "");
+            LeaveCriticalSection(&m->mu);
+            return 0;
+        }
+        CloseHandle(e->handle);
+        free(e->path);
+        memmove(&m->cache[i], &m->cache[i + 1], (m->cache_len - i - 1) * sizeof(CacheEntry));
+        m->cache_len--;
+        break;
+    }
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+    if (!h) {
+        set_err_win32(err, errlen, "", GetLastError());
+        LeaveCriticalSection(&m->mu);
+        return -1;
+    }
+    WCHAR namebuf[32768];
+    DWORD sz = 32768;
+    if (!QueryFullProcessImageNameW(h, 0, namebuf, &sz)) {
+        DWORD gle = GetLastError();
+        CloseHandle(h);
+        set_err_win32(err, errlen, "", gle);
+        LeaveCriticalSection(&m->mu);
+        return -1;
+    }
+    if (sz >= 32768) sz = 32767;
+    namebuf[sz] = 0;
+    char *path = wide_to_utf8(namebuf);
+    if (m->cache_len >= 256) {
+        for (size_t i = 0; i < m->cache_len;) {
+            if (now >= m->cache[i].expires_ms) {
+                CloseHandle(m->cache[i].handle);
+                free(m->cache[i].path);
+                memmove(&m->cache[i], &m->cache[i + 1], (m->cache_len - i - 1) * sizeof(CacheEntry));
+                m->cache_len--;
+            } else i++;
+        }
+    }
+    const char *route = m->select_route(m->select_ctx, path, &key->remote);
+    *route_out = xstrdup(route ? route : "");
+    if (m->cache_len < 256) {
+        /* ownership of path moves into the cache; never freed by the caller */
+        CacheEntry *e = &m->cache[m->cache_len++];
+        e->pid = pid;
+        e->handle = h;
+        e->path = path;
+        e->expires_ms = now + 60 * 1000;
+        e->used = true;
+    } else {
+        CloseHandle(h);
+        free(path);
+    }
+    LeaveCriticalSection(&m->mu);
+    return 0;
+}

@@ -1,0 +1,21 @@
+# Build outputs
+build/
+dist/
+*.exe
+*.pdb
+*.obj
+*.ilk
+*.idb
+*.exp
+*.res
+
+# Personal runtime config (copy config.example.json to start)
+config.json
+
+# Logs and editor/OS files
+*.log
+.vs/
+.vscode/
+*.user
+*.suo
+Thumbs.db
