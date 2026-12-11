@@ -447,40 +447,19 @@ static void paint_dark_edit_nc(Gui *g, HWND hwnd) {
     int W = wr.right - wr.left, H = wr.bottom - wr.top;
     HDC hdc = GetWindowDC(hwnd);
     if (!hdc) return;
-    /* During WM_PAINT the window DC clip may exclude the NC area; allow the
-     * whole window so the scrollbar/border repaints are not clipped away. */
-    HRGN clip = CreateRectRgn(0, 0, W, H);
-    SelectClipRgn(hdc, clip);
     HBRUSH bg = theme_bg_brush(g);
     RECT band;
     SetRect(&band, 0, 0, W, cr.top); FillRect(hdc, &band, bg);
     SetRect(&band, 0, cr.bottom, W, H); FillRect(hdc, &band, bg);
     SetRect(&band, 0, cr.top, cr.left, cr.bottom); FillRect(hdc, &band, bg);
     SetRect(&band, cr.right, cr.top, W, cr.bottom); FillRect(hdc, &band, bg);
-    HBRUSH border = CreateSolidBrush(RGB(0x4A, 0x52, 0x61));
+    HBRUSH border = CreateSolidBrush(g->dark ? RGB(0x4A, 0x52, 0x61) : RGB(0xAD, 0xAD, 0xAD));
     RECT full = {0, 0, W, H};
     FrameRect(hdc, &full, border);
     DeleteObject(border);
     paint_dark_scrollbar(g, hdc, hwnd, OBJID_VSCROLL, &wr);
     paint_dark_scrollbar(g, hdc, hwnd, OBJID_HSCROLL, &wr);
-    SelectClipRgn(hdc, NULL);
-    DeleteObject(clip);
     ReleaseDC(hwnd, hdc);
-}
-
-/* Backstop: the edit/theme engine occasionally repaints scrollbars light
- * outside paint messages; repaint dark periodically while dark. */
-static DWORD WINAPI drag_repaint_thread(LPVOID arg) {
-    Gui *g = (Gui *)arg;
-    while (IsWindow(g->hwnd)) {
-        if (g->dark) {
-            HWND edits[4] = {g->apps_edit, g->socks_edit, g->domains_edit, g->logs_edit};
-            for (int i = 0; i < 4; i++)
-                if (edits[i] && IsWindow(edits[i])) paint_dark_edit_nc(g, edits[i]);
-        }
-        Sleep(50);
-    }
-    return 0;
 }
 
 #define EDIT_DRAG_TIMER 777
@@ -493,7 +472,8 @@ typedef struct {
     int sb;      /* SB_VERT / SB_HORZ */
     int mode;    /* 0 thumb, 1 page, 2 arrow */
     int dir;     /* -1 / +1 */
-    RECT track;  /* client coords, between arrow buttons */
+    RECT bar;    /* window coords, whole scrollbar */
+    RECT track;  /* window coords, between arrow buttons */
     RECT thumb;
     int grab;
     int ticks;
@@ -517,9 +497,8 @@ static int drag_line_cmd(void) {
 }
 
 static bool scrollbar_drag_begin(Gui *g, HWND hwnd, LPARAM lp) {
-    POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-    POINT sp = pt;
-    ClientToScreen(hwnd, &sp);
+    /* NC mouse messages carry screen coordinates; convert to client coords. */
+    POINT sp = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
     LRESULT ht = CallWindowProcW(old_edit_proc, hwnd, WM_NCHITTEST, 0, MAKELPARAM(sp.x, sp.y));
     if (ht != HTVSCROLL && ht != HTHSCROLL) return false;
     int bar_id = ht == HTVSCROLL ? OBJID_VSCROLL : OBJID_HSCROLL;
@@ -549,9 +528,11 @@ static bool scrollbar_drag_begin(Gui *g, HWND hwnd, LPARAM lp) {
         SetRect(&a1, bar.left, bar.top, bar.left + b, bar.bottom);
         SetRect(&a2, bar.right - b, bar.top, bar.right, bar.bottom);
     }
+    POINT pt = {sp.x - co.x, sp.y - co.y};
     memset(&scroll_drag, 0, sizeof(scroll_drag));
     scroll_drag.hwnd = hwnd;
     scroll_drag.sb = sb;
+    scroll_drag.bar = bar;
     scroll_drag.track = track;
     scroll_drag.thumb = thumb;
     int mp = sb == SB_VERT ? pt.y : pt.x;
@@ -575,7 +556,9 @@ static bool scrollbar_drag_begin(Gui *g, HWND hwnd, LPARAM lp) {
 
 static void scrollbar_drag_move(Gui *g, HWND hwnd, LPARAM lp) {
     if (scroll_drag.mode == 0) {
-        POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        POINT co = {0, 0};
+        ClientToScreen(hwnd, &co);
+        POINT pt = {GET_X_LPARAM(lp) - co.x, GET_Y_LPARAM(lp) - co.y};
         bool vert = scroll_drag.sb == SB_VERT;
         SCROLLINFO si;
         si.cbSize = sizeof(si);
@@ -618,16 +601,22 @@ static void scrollbar_drag_end(Gui *g, HWND hwnd) {
     paint_dark_edit_nc(g, hwnd);
 }
 
+#define WM_EDIT_REPAINTNC (WM_USER + 0x777)
+
 static LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (!old_edit_proc) return DefWindowProcW(hwnd, msg, wp, lp);
     HWND root = GetAncestor(hwnd, GA_ROOT);
     Gui *g = root ? (Gui *)GetWindowLongPtrW(root, GWLP_USERDATA) : NULL;
+    if (msg == WM_EDIT_REPAINTNC) {
+        if (g && g->dark) paint_dark_edit_nc(g, hwnd);
+        return 0;
+    }
     if (g && g->dark) {
-        if (msg == WM_LBUTTONDOWN && scrollbar_drag_begin(g, hwnd, lp)) return 0;
+        if (msg == WM_NCLBUTTONDOWN && scrollbar_drag_begin(g, hwnd, lp)) return 0;
         if (scroll_drag.hwnd == hwnd) {
-            if (msg == WM_MOUSEMOVE) { scrollbar_drag_move(g, hwnd, lp); return 0; }
+            if (msg == WM_NCMOUSEMOVE) { scrollbar_drag_move(g, hwnd, lp); return 0; }
             if (msg == WM_TIMER && wp == EDIT_DRAG_TIMER) { scrollbar_drag_timer(g, hwnd); return 0; }
-            if (msg == WM_LBUTTONUP) {
+            if (msg == WM_NCLBUTTONUP) {
                 if (GetCapture() == hwnd) ReleaseCapture();
                 scrollbar_drag_end(g, hwnd);
                 return 0;
@@ -638,21 +627,32 @@ static LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARA
                 return 0;
             }
         }
-    }
-    if (g && g->dark && msg == WM_NCPAINT) {
-        /* Skip the original NC paint entirely: letting it run first would
-         * flash the light scrollbar/edge on screen before our repaint. */
-        paint_dark_edit_nc(g, hwnd);
-        if (wp == 1 && lp) DeleteObject((HGDIOBJ)lp);
-        return 0;
+        if (msg == WM_SETCURSOR) {
+            int ht = (int)LOWORD(lp);
+            if (ht == HTVSCROLL || ht == HTBOTTOMRIGHT) {
+                SetCursor(LoadCursorW(NULL, (LPCWSTR)(INT_PTR)IDC_SIZENS));
+                return TRUE;
+            }
+            if (ht == HTHSCROLL) {
+                SetCursor(LoadCursorW(NULL, (LPCWSTR)(INT_PTR)IDC_SIZEWE));
+                return TRUE;
+            }
+        }
+        if (msg == WM_NCPAINT) {
+            /* Skip the original NC paint entirely: letting it run first would
+             * flash the light scrollbar/edge on screen before our repaint. */
+            paint_dark_edit_nc(g, hwnd);
+            if (wp == 1 && lp) DeleteObject((HGDIOBJ)lp);
+            return 0;
+        }
     }
     {
         LRESULT r = CallWindowProcW(old_edit_proc, hwnd, msg, wp, lp);
         /* The edit also draws its scrollbars during WM_PAINT and on
-         * WM_THEMECHANGED (after our NC paint); repaint right after, in
-         * the same message, so no light frame reaches the screen. */
+         * WM_THEMECHANGED; repaint NC right after via a posted message so
+         * it lands in the same frame as the paint that drew light. */
         if (g && g->dark && (msg == WM_PAINT || msg == WM_THEMECHANGED))
-            paint_dark_edit_nc(g, hwnd);
+            PostMessageW(hwnd, WM_EDIT_REPAINTNC, 0, 0);
         return r;
     }
 }
@@ -1719,7 +1719,6 @@ int run_desktop(Manager *mgr, char *err, size_t errlen) {
      * edit (the Z-order default would pick the last created button). */
     SetFocus(g.apps_edit);
     SetTimer(hwnd, 1, 400, NULL);
-    HANDLE drag_thread = CreateThread(NULL, 0, drag_repaint_thread, &g, 0, NULL);
     poll_tick(&g);
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
@@ -1730,10 +1729,6 @@ int run_desktop(Manager *mgr, char *err, size_t errlen) {
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
-    }
-    if (drag_thread) {
-        WaitForSingleObject(drag_thread, INFINITE);
-        CloseHandle(drag_thread);
     }
     manager_reap_finished(mgr);
     char serr[1024];
