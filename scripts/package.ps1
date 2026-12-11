@@ -50,6 +50,13 @@ try {
         }
     }
 
+    # Remove artifacts left by older package runs.
+    Remove-Item -LiteralPath @(
+        (Join-Path $Output 'config.example.json'),
+        (Join-Path $Output 'start-admin.cmd'),
+        (Join-Path $Output 'start-admin.ps1')
+    ) -Force -ErrorAction SilentlyContinue
+
     # WinDivert.dll and WinDivert64.sys are embedded in myappnet.exe and released
     # at runtime; only the upstream notices are shipped separately.
     Remove-Item -LiteralPath (Join-Path $Output 'WinDivert.dll'), (Join-Path $Output 'WinDivert64.sys') -Force -ErrorAction SilentlyContinue
@@ -62,11 +69,8 @@ try {
     New-Item -ItemType Directory -Force -Path $licenses | Out-Null
     Copy-Item (Join-Path $project 'licenses\*') -Destination $licenses
 
-    Copy-Item (Join-Path $PSScriptRoot 'start-admin.ps1'), (Join-Path $PSScriptRoot 'start-admin.cmd') -Destination $Output
-    Copy-Item (Join-Path $project 'config.example.json') (Join-Path $Output 'config.example.json')
-
     Write-Host "MyAppNet (C) package ready: $Output"
-    Write-Host 'Launch myappnet.exe (Windows shows the UAC prompt) or start-admin.cmd.'
+    Write-Host 'Launch myappnet.exe (Windows shows the UAC prompt).'
 } finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
 }

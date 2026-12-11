@@ -106,8 +106,8 @@ static const LocalizeEntry kLocalize[] = {
     {"parse configuration:", "解析配置文件失败："},
     {"invalid timeout", "连接超时或最大连接数配置超出范围。"},
     {"listen 0.0.0.0:", "无法监听本机 TCP 中继端口（默认 34010）：端口已被其他程序占用。若系统托盘中还有 MyAppNet 实例，请先右键退出，再重试。"},
-    {"administrator rights required", "需要管理员权限：请运行 start-admin.cmd，在 UAC 提示中允许后再启动代理。"},
-    {"access is denied", "访问被拒绝，请通过管理员启动脚本运行 MyAppNet。"},
+    {"administrator rights required", "需要管理员权限：请以管理员身份运行 MyAppNet，并在 UAC 提示中允许。"},
+    {"access is denied", "访问被拒绝，请以管理员身份运行 MyAppNet。"},
     {"windivert", "WinDivert 驱动加载失败。请确认驱动文件完整，并以管理员身份启动 MyAppNet。"},
 };
 

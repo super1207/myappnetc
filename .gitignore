@@ -9,7 +9,7 @@ dist/
 *.exp
 *.res
 
-# Personal runtime config (copy config.example.json to start)
+# Runtime config managed by the application
 config.json
 
 # Logs and editor/OS files
