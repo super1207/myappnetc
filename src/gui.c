@@ -227,6 +227,24 @@ static void theme_save_dark(bool dark) {
     }
 }
 
+/* Undocumented uxtheme dark-mode APIs (ordinals 135/136/137): make themed
+ * parts we do not owner-draw (edit scrollbars, client edges) follow the
+ * app theme. No-op on systems without them. */
+static void theme_apply_system_mode(bool dark) {
+    HMODULE ux = LoadLibraryW(L"uxtheme.dll");
+    if (!ux) return;
+    typedef void (WINAPI *SetPreferredAppModeFn)(int);
+    typedef void (WINAPI *FlushFn)(void);
+    SetPreferredAppModeFn set_mode =
+        (SetPreferredAppModeFn)GetProcAddress(ux, (LPCSTR)(INT_PTR)135);
+    FlushFn refresh = (FlushFn)GetProcAddress(ux, (LPCSTR)(INT_PTR)136);
+    FlushFn flush = (FlushFn)GetProcAddress(ux, (LPCSTR)(INT_PTR)137);
+    if (set_mode) set_mode(dark ? 2 /* ForceDark */ : 3 /* ForceLight */);
+    if (flush) flush();
+    if (refresh) refresh();
+    FreeLibrary(ux);
+}
+
 static void theme_apply_titlebar(Gui *g) {
     if (!g || !g->hwnd) return;
     HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
@@ -360,11 +378,123 @@ static HWND make_button(HWND parent, int id, const WCHAR *text, HFONT font) {
     return h;
 }
 
+/* Explorer theme: edit scrollbars/client edges follow the preferred app
+ * mode (dark when ForceDark was set), unlike the default theme. */
+static void theme_set_explorer(HWND h) {
+    if (!h) return;
+    HMODULE ux = LoadLibraryW(L"uxtheme.dll");
+    if (!ux) return;
+    typedef HRESULT (WINAPI *SetWindowThemeFn)(HWND, LPCWSTR, LPCWSTR);
+    SetWindowThemeFn fn = (SetWindowThemeFn)GetProcAddress(ux, "SetWindowTheme");
+    if (fn) fn(h, L"Explorer", NULL);
+    FreeLibrary(ux);
+}
+
+/* Dark-mode non-client paint for edits: repaint the client-edge border and
+ * built-in scrollbars in theme colors. Hit testing/mouse handling stay with
+ * the default edit proc, so scrolling behavior is unchanged. */
+static void paint_dark_scrollbar(Gui *g, HDC hdc, HWND hwnd, int bar_id, const RECT *wrect) {
+    SCROLLBARINFO sbi;
+    sbi.cbSize = sizeof(sbi);
+    if (!GetScrollBarInfo(hwnd, bar_id, &sbi)) return;
+    RECT bar = sbi.rcScrollBar;
+    OffsetRect(&bar, -wrect->left, -wrect->top);
+    RECT thumb;
+    if (bar_id == OBJID_VSCROLL)
+        SetRect(&thumb, bar.left, sbi.xyThumbTop - wrect->top, bar.right, sbi.xyThumbBottom - wrect->top);
+    else
+        SetRect(&thumb, sbi.xyThumbTop - wrect->left, bar.top, sbi.xyThumbBottom - wrect->left, bar.bottom);
+    FillRect(hdc, &bar, g->surface_dark);
+    FillRect(hdc, &thumb, g->btn_dark);
+    HBRUSH border = CreateSolidBrush(RGB(0x4A, 0x52, 0x61));
+    FrameRect(hdc, &thumb, border);
+    HBRUSH arrowbr = g->btn_dark;
+    COLORREF arrowc = RGB(0xC8, 0xCD, 0xD6);
+    int b = sbi.dxyLineButton;
+    if (b > 0) {
+        RECT a1, a2;
+        POINT pts1[3], pts2[3];
+        if (bar_id == OBJID_VSCROLL) {
+            SetRect(&a1, bar.left, bar.top, bar.right, bar.top + b);
+            SetRect(&a2, bar.left, bar.bottom - b, bar.right, bar.bottom);
+            int cx = (a1.left + a1.right) / 2;
+            pts1[0].x = cx - 4; pts1[0].y = a1.top + b / 2 + 2;
+            pts1[1].x = cx + 4; pts1[1].y = a1.top + b / 2 + 2;
+            pts1[2].x = cx;     pts1[2].y = a1.top + b / 2 - 3;
+            pts2[0].x = cx - 4; pts2[0].y = a2.top + b / 2 - 2;
+            pts2[1].x = cx + 4; pts2[1].y = a2.top + b / 2 - 2;
+            pts2[2].x = cx;     pts2[2].y = a2.top + b / 2 + 3;
+        } else {
+            SetRect(&a1, bar.left, bar.top, bar.left + b, bar.bottom);
+            SetRect(&a2, bar.right - b, bar.top, bar.right, bar.bottom);
+            int cy = (a1.top + a1.bottom) / 2;
+            pts1[0].x = a1.left + b / 2 + 2; pts1[0].y = cy - 4;
+            pts1[1].x = a1.left + b / 2 + 2; pts1[1].y = cy + 4;
+            pts1[2].x = a1.left + b / 2 - 3; pts1[2].y = cy;
+            pts2[0].x = a2.left + b / 2 - 2; pts2[0].y = cy - 4;
+            pts2[1].x = a2.left + b / 2 - 2; pts2[1].y = cy + 4;
+            pts2[2].x = a2.left + b / 2 + 3; pts2[2].y = cy;
+        }
+        FillRect(hdc, &a1, arrowbr);
+        FillRect(hdc, &a2, arrowbr);
+        FrameRect(hdc, &a1, border);
+        FrameRect(hdc, &a2, border);
+        HBRUSH abr = CreateSolidBrush(arrowc);
+        HGDIOBJ oldb = SelectObject(hdc, abr);
+        Polygon(hdc, pts1, 3);
+        Polygon(hdc, pts2, 3);
+        SelectObject(hdc, oldb);
+        DeleteObject(abr);
+    }
+    DeleteObject(border);
+}
+
+static WNDPROC old_edit_proc;
+
+static LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (!old_edit_proc) return DefWindowProcW(hwnd, msg, wp, lp);
+    LRESULT r = CallWindowProcW(old_edit_proc, hwnd, msg, wp, lp);
+    if (msg != WM_NCPAINT) return r;
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    Gui *g = root ? (Gui *)GetWindowLongPtrW(root, GWLP_USERDATA) : NULL;
+    if (!g || !g->dark) return r;
+    RECT wr;
+    if (!GetWindowRect(hwnd, &wr)) return r;
+    RECT cr;
+    GetClientRect(hwnd, &cr);
+    POINT co = {cr.left, cr.top};
+    ClientToScreen(hwnd, &co);
+    int ox = co.x - wr.left, oy = co.y - wr.top;
+    cr.left += ox; cr.top += oy; cr.right += ox; cr.bottom += oy;
+    int W = wr.right - wr.left, H = wr.bottom - wr.top;
+    HDC hdc = GetWindowDC(hwnd);
+    if (!hdc) return r;
+    HBRUSH bg = theme_bg_brush(g);
+    RECT band;
+    SetRect(&band, 0, 0, W, cr.top); FillRect(hdc, &band, bg);
+    SetRect(&band, 0, cr.bottom, W, H); FillRect(hdc, &band, bg);
+    SetRect(&band, 0, cr.top, cr.left, cr.bottom); FillRect(hdc, &band, bg);
+    SetRect(&band, cr.right, cr.top, W, cr.bottom); FillRect(hdc, &band, bg);
+    HBRUSH border = CreateSolidBrush(RGB(0x4A, 0x52, 0x61));
+    RECT full = {0, 0, W, H};
+    FrameRect(hdc, &full, border);
+    DeleteObject(border);
+    paint_dark_scrollbar(g, hdc, hwnd, OBJID_VSCROLL, &wr);
+    paint_dark_scrollbar(g, hdc, hwnd, OBJID_HSCROLL, &wr);
+    ReleaseDC(hwnd, hdc);
+    return r;
+}
+
 static HWND make_edit(HWND parent, int id, HFONT font, DWORD style, DWORD ex) {
     HWND h = CreateWindowExW(ex, L"EDIT", L"",
                              WS_CHILD | WS_TABSTOP | WS_VISIBLE | WS_CLIPSIBLINGS | style,
                              0, 0, 0, 0, parent, (HMENU)(INT_PTR)id, g_hInstance, NULL);
     if (h && font) SendMessageW(h, WM_SETFONT, (WPARAM)font, TRUE);
+    theme_set_explorer(h);
+    if (h) {
+        WNDPROC prev = (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)edit_subclass_proc);
+        if (prev && prev != (WNDPROC)edit_subclass_proc) old_edit_proc = prev;
+    }
     return h;
 }
 
@@ -633,6 +763,7 @@ static void refresh_state_ui(Gui *g, const ManagerState *state) {
 static void do_toggle_theme(Gui *g) {
     g->dark = !g->dark;
     theme_save_dark(g->dark);
+    theme_apply_system_mode(g->dark);
     theme_apply_titlebar(g);
     ManagerState state;
     manager_state(g->mgr, &state);
@@ -1330,6 +1461,7 @@ int run_desktop(Manager *mgr, char *err, size_t errlen) {
     g.surface_dark = CreateSolidBrush(RGB(0x2A, 0x2F, 0x38));
     g.btn_dark = CreateSolidBrush(RGB(0x33, 0x39, 0x45));
     g.dark = theme_load_dark();
+    theme_apply_system_mode(g.dark);
     DWORD win_style = WS_OVERLAPPEDWINDOW | WS_CLIPSIBLINGS;
     DWORD win_exstyle = WS_EX_CONTROLPARENT;
     /* Walk's declarative Size is the *outer* window size. The layout's
