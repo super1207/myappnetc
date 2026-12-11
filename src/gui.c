@@ -735,6 +735,33 @@ static void scrollbar_drag_end(Gui *g, HWND hwnd) {
     paint_dark_edit_nc(g, hwnd);
 }
 
+/* Without WS_VSCROLL the edit does not scroll to follow the caret, so new
+ * lines below the fold look like they cannot be entered. Scroll it back. */
+static void edit_ensure_caret_visible(HWND hwnd) {
+    LONG end_pos = 0;
+    LRESULT start = CallWindowProcW(old_edit_proc, hwnd, EM_GETSEL, (WPARAM)&end_pos, 0);
+    int line = (int)CallWindowProcW(old_edit_proc, hwnd, EM_LINEFROMCHAR, (WPARAM)start, 0);
+    int first = (int)SendMessageW(hwnd, EM_GETFIRSTVISIBLELINE, 0, 0);
+    int vis = edit_visible_lines(hwnd);
+    int dy = 0;
+    if (line < first) dy = line - first;
+    else if (line >= first + vis) dy = line - (first + vis - 1);
+    if (dy) CallWindowProcW(old_edit_proc, hwnd, EM_LINESCROLL, 0, (LPARAM)dy);
+}
+
+/* Without WS_VSCROLL the edit refuses a newline when the caret is on the
+ * last visible line. Scroll down first so there is room to insert. */
+static void edit_scroll_down_for_newline(HWND hwnd) {
+    LONG end_pos = 0;
+    LRESULT start = CallWindowProcW(old_edit_proc, hwnd, EM_GETSEL, (WPARAM)&end_pos, 0);
+    int line = (int)CallWindowProcW(old_edit_proc, hwnd, EM_LINEFROMCHAR, (WPARAM)start, 0);
+    int first = (int)SendMessageW(hwnd, EM_GETFIRSTVISIBLELINE, 0, 0);
+    int vis = edit_visible_lines(hwnd);
+    if (line >= first + vis - 1)
+        CallWindowProcW(old_edit_proc, hwnd, EM_LINESCROLL, 0,
+                        (LPARAM)(line - (first + vis - 1) + 1));
+}
+
 static LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (!old_edit_proc) return DefWindowProcW(hwnd, msg, wp, lp);
     HWND root = GetAncestor(hwnd, GA_ROOT);
@@ -823,7 +850,45 @@ static LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARA
             return 0;
         }
     }
-    return CallWindowProcW(old_edit_proc, hwnd, msg, wp, lp);
+    if (msg == WM_CHAR && wp == '\r') {
+        DWORD st = (DWORD)GetWindowLongW(hwnd, GWL_STYLE);
+        if ((st & ES_MULTILINE) && (st & ES_WANTRETURN)) {
+            /* The edit refuses a newline that would move the caret past the
+             * last visible line when it has no scrollbar. Insert it ourselves
+             * by rebuilding the text, then restore the caret and scroll. */
+            LONG end_pos = 0;
+            LRESULT start = CallWindowProcW(old_edit_proc, hwnd, EM_GETSEL, (WPARAM)&end_pos, 0);
+            int len = (int)CallWindowProcW(old_edit_proc, hwnd, WM_GETTEXTLENGTH, 0, 0);
+            WCHAR *buf = xmalloc(((size_t)len + 4) * sizeof(WCHAR));
+            CallWindowProcW(old_edit_proc, hwnd, WM_GETTEXT, (WPARAM)(len + 1), (LPARAM)buf);
+            WCHAR *nb = xmalloc(((size_t)len + 4) * sizeof(WCHAR));
+            size_t si = (size_t)start, ei = (size_t)end_pos;
+            if (si > (size_t)len) si = (size_t)len;
+            if (ei < si) ei = si;
+            if (ei > (size_t)len) ei = (size_t)len;
+            memcpy(nb, buf, si * sizeof(WCHAR));
+            nb[si] = L'\r';
+            nb[si + 1] = L'\n';
+            memcpy(nb + si + 2, buf + ei, ((size_t)len - ei) * sizeof(WCHAR));
+            nb[len + 2 - (ei - si)] = 0;
+            CallWindowProcW(old_edit_proc, hwnd, WM_SETTEXT, 0, (LPARAM)nb);
+            CallWindowProcW(old_edit_proc, hwnd, EM_SETSEL, (WPARAM)(si + 2), (LPARAM)(si + 2));
+            free(buf);
+            free(nb);
+            edit_ensure_caret_visible(hwnd);
+            return 0;
+        }
+        edit_scroll_down_for_newline(hwnd);
+    }
+    else if (msg == EM_REPLACESEL) {
+        const WCHAR *s = (const WCHAR *)lp;
+        if (s && wcschr(s, L'\n')) edit_scroll_down_for_newline(hwnd);
+    }
+    {
+        LRESULT r = CallWindowProcW(old_edit_proc, hwnd, msg, wp, lp);
+        if (msg == WM_CHAR || msg == WM_KEYDOWN) edit_ensure_caret_visible(hwnd);
+        return r;
+    }
 }
 
 static HWND make_edit(HWND parent, int id, HFONT font, DWORD style, DWORD ex) {
