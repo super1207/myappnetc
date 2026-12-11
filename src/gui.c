@@ -205,26 +205,9 @@ typedef struct {
     WLItem *layout_root;
 } Gui;
 
-/* ---- light/dark theme (persisted in HKCU\Software\MyAppNet) ---- */
+/* ---- light/dark theme (persisted in config.json as "theme") ---- */
 static HBRUSH theme_bg_brush(const Gui *g) {
     return (g && g->dark) ? g->bg_dark : (g ? g->bg_light : NULL);
-}
-
-static bool theme_load_dark(void) {
-    DWORD v = 0, sz = sizeof(v);
-    LONG rc = RegGetValueW(HKEY_CURRENT_USER, L"Software\\MyAppNet", L"Theme",
-                           RRF_RT_REG_DWORD, NULL, &v, &sz);
-    return rc == ERROR_SUCCESS && v != 0;
-}
-
-static void theme_save_dark(bool dark) {
-    HKEY k;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\MyAppNet", 0, NULL, 0,
-                        KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
-        DWORD v = dark ? 1 : 0;
-        RegSetValueExW(k, L"Theme", 0, REG_DWORD, (const BYTE *)&v, sizeof(v));
-        RegCloseKey(k);
-    }
 }
 
 /* Undocumented uxtheme dark-mode APIs (ordinals 135/136/137): make themed
@@ -451,15 +434,9 @@ static void paint_dark_scrollbar(Gui *g, HDC hdc, HWND hwnd, int bar_id, const R
 
 static WNDPROC old_edit_proc;
 
-static LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (!old_edit_proc) return DefWindowProcW(hwnd, msg, wp, lp);
-    LRESULT r = CallWindowProcW(old_edit_proc, hwnd, msg, wp, lp);
-    if (msg != WM_NCPAINT) return r;
-    HWND root = GetAncestor(hwnd, GA_ROOT);
-    Gui *g = root ? (Gui *)GetWindowLongPtrW(root, GWLP_USERDATA) : NULL;
-    if (!g || !g->dark) return r;
+static void paint_dark_edit_nc(Gui *g, HWND hwnd) {
     RECT wr;
-    if (!GetWindowRect(hwnd, &wr)) return r;
+    if (!GetWindowRect(hwnd, &wr)) return;
     RECT cr;
     GetClientRect(hwnd, &cr);
     POINT co = {cr.left, cr.top};
@@ -468,7 +445,7 @@ static LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARA
     cr.left += ox; cr.top += oy; cr.right += ox; cr.bottom += oy;
     int W = wr.right - wr.left, H = wr.bottom - wr.top;
     HDC hdc = GetWindowDC(hwnd);
-    if (!hdc) return r;
+    if (!hdc) return;
     HBRUSH bg = theme_bg_brush(g);
     RECT band;
     SetRect(&band, 0, 0, W, cr.top); FillRect(hdc, &band, bg);
@@ -482,6 +459,46 @@ static LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARA
     paint_dark_scrollbar(g, hdc, hwnd, OBJID_VSCROLL, &wr);
     paint_dark_scrollbar(g, hdc, hwnd, OBJID_HSCROLL, &wr);
     ReleaseDC(hwnd, hdc);
+}
+
+/* During scrollbar thumb tracking the edit control redraws the thumb itself
+ * (light) in a modal loop that never reaches this proc, so a small thread
+ * repaints the captured edit's non-client area while a drag is in progress. */
+static DWORD WINAPI drag_repaint_thread(LPVOID arg) {
+    Gui *g = (Gui *)arg;
+    while (IsWindow(g->hwnd)) {
+        if (g->dark) {
+            HWND edits[4] = {g->apps_edit, g->socks_edit, g->domains_edit, g->logs_edit};
+            for (int i = 0; i < 4; i++)
+                if (edits[i] && IsWindow(edits[i])) paint_dark_edit_nc(g, edits[i]);
+        }
+        Sleep(30);
+    }
+    return 0;
+}
+
+#define EDIT_DRAG_TIMER 777
+
+static LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (!old_edit_proc) return DefWindowProcW(hwnd, msg, wp, lp);
+    if (msg == WM_LBUTTONDOWN) SetTimer(hwnd, EDIT_DRAG_TIMER, 15, NULL);
+    LRESULT r = CallWindowProcW(old_edit_proc, hwnd, msg, wp, lp);
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    Gui *g = root ? (Gui *)GetWindowLongPtrW(root, GWLP_USERDATA) : NULL;
+    if (!g || !g->dark) {
+        if (msg == WM_LBUTTONUP || msg == WM_CANCELMODE) KillTimer(hwnd, EDIT_DRAG_TIMER);
+        return r;
+    }
+    bool dragging = (GetCapture() == hwnd);
+    /* During scrollbar thumb tracking the edit redraws the thumb itself
+     * (light) without WM_NCPAINT; repaint on timer/mouse-move while captured. */
+    if (msg == WM_NCPAINT || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
+        (msg == WM_MOUSEMOVE && dragging) ||
+        (msg == WM_TIMER && wp == EDIT_DRAG_TIMER))
+        paint_dark_edit_nc(g, hwnd);
+    if (msg == WM_LBUTTONUP || msg == WM_CANCELMODE ||
+        (msg == WM_TIMER && wp == EDIT_DRAG_TIMER && !dragging))
+        KillTimer(hwnd, EDIT_DRAG_TIMER);
     return r;
 }
 
@@ -568,6 +585,7 @@ static void restore_window(Gui *g) {
 static void read_config_from_ui(Gui *g, UserConfig *out) {
     user_config_init(out);
     out->relay_port = 0;
+    out->dark_theme = g->dark;
     WCHAR *apps_w = get_text_wide(g->apps_edit);
     char *apps_u = wide_to_utf8(apps_w);
     free(apps_w);
@@ -762,11 +780,14 @@ static void refresh_state_ui(Gui *g, const ManagerState *state) {
 
 static void do_toggle_theme(Gui *g) {
     g->dark = !g->dark;
-    theme_save_dark(g->dark);
-    theme_apply_system_mode(g->dark);
-    theme_apply_titlebar(g);
     ManagerState state;
     manager_state(g->mgr, &state);
+    state.config.dark_theme = g->dark;
+    char serr[512];
+    serr[0] = 0;
+    (void)manager_save(g->mgr, &state.config, serr, sizeof(serr));
+    theme_apply_system_mode(g->dark);
+    theme_apply_titlebar(g);
     refresh_state_ui(g, &state);
     manager_state_free(&state);
     RedrawWindow(g->hwnd, NULL, NULL,
@@ -1460,7 +1481,7 @@ int run_desktop(Manager *mgr, char *err, size_t errlen) {
     g.bg_dark = CreateSolidBrush(RGB(0x1E, 0x22, 0x28));
     g.surface_dark = CreateSolidBrush(RGB(0x2A, 0x2F, 0x38));
     g.btn_dark = CreateSolidBrush(RGB(0x33, 0x39, 0x45));
-    g.dark = theme_load_dark();
+    g.dark = initial.config.dark_theme;
     theme_apply_system_mode(g.dark);
     DWORD win_style = WS_OVERLAPPEDWINDOW | WS_CLIPSIBLINGS;
     DWORD win_exstyle = WS_EX_CONTROLPARENT;
@@ -1543,6 +1564,7 @@ int run_desktop(Manager *mgr, char *err, size_t errlen) {
      * edit (the Z-order default would pick the last created button). */
     SetFocus(g.apps_edit);
     SetTimer(hwnd, 1, 400, NULL);
+    HANDLE drag_thread = CreateThread(NULL, 0, drag_repaint_thread, &g, 0, NULL);
     poll_tick(&g);
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
@@ -1553,6 +1575,10 @@ int run_desktop(Manager *mgr, char *err, size_t errlen) {
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+    }
+    if (drag_thread) {
+        WaitForSingleObject(drag_thread, INFINITE);
+        CloseHandle(drag_thread);
     }
     manager_reap_finished(mgr);
     char serr[1024];

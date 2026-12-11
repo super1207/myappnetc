@@ -9,6 +9,7 @@ typedef struct {
     char *socks5;
     StrList domains;
     long long relay_port; /* 0 = auto */
+    bool dark_theme;
     bool legacy_filters_cleared;
 } UserConfig;
 

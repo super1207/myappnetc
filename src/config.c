@@ -28,6 +28,7 @@ void user_config_copy(UserConfig *dst, const UserConfig *src) {
     free(dst->socks5);
     dst->socks5 = xstrdup(src->socks5 ? src->socks5 : "");
     dst->relay_port = src->relay_port;
+    dst->dark_theme = src->dark_theme;
     dst->legacy_filters_cleared = src->legacy_filters_cleared;
 }
 void user_config_set_socks5(UserConfig *c, const char *s) {
@@ -188,7 +189,7 @@ int load_user_config(const char *path, UserConfig *out, char *err, size_t errlen
         set_err(err, errlen, "解析配置文件失败：json: cannot unmarshal into UserConfig");
         rc = -1;
     } else {
-        static const char *allowed[] = {"apps", "socks5", "domains", "relay_port", "target_ips", "target_ports"};
+        static const char *allowed[] = {"apps", "socks5", "domains", "relay_port", "theme", "target_ips", "target_ports"};
         for (size_t i = 0; i < root->plen && rc == 0; i++) {
             bool known = false;
             for (size_t k = 0; k < sizeof(allowed) / sizeof(allowed[0]); k++)
@@ -237,6 +238,16 @@ int load_user_config(const char *path, UserConfig *out, char *err, size_t errlen
                 } else {
                     cfg.relay_port = strtoll(raw, NULL, 10);
                 }
+            }
+        }
+        if (rc == 0 && (v = json_obj_get_fold(root, "theme")) != NULL) {
+            if (v->type == J_STRING) {
+                if (strcmp(v->string, "dark") == 0) cfg.dark_theme = true;
+                else if (strcmp(v->string, "light") == 0) cfg.dark_theme = false;
+                else { set_err(err, errlen, "解析配置文件失败：theme must be \"dark\" or \"light\""); rc = -1; }
+            } else if (v->type != J_NULL) {
+                set_err(err, errlen, "解析配置文件失败：json: cannot unmarshal into string");
+                rc = -1;
             }
         }
         if (rc == 0) {
@@ -333,6 +344,9 @@ int save_user_config(const char *path, const UserConfig *cfg_in, char *err, size
     }
     if (cfg.relay_port != 0) {
         sb_printf(&b, ",\n  \"relay_port\": %lld", cfg.relay_port);
+    }
+    if (cfg.dark_theme) {
+        sb_puts(&b, ",\n  \"theme\": \"dark\"");
     }
     sb_puts(&b, "\n}\n");
     char *text = sb_finish(&b);
