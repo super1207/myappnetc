@@ -483,6 +483,16 @@ static ScrollDrag scroll_drag;
 
 static void drag_send_scroll(HWND hwnd, int sb, int cmd, int pos) {
     UINT msg = sb == SB_VERT ? WM_VSCROLL : WM_HSCROLL;
+    if (cmd == SB_THUMBTRACK) {
+        /* The edit reads the track position from scroll info during thumb
+         * tracking; native tracking updates it via SetScrollInfo first. */
+        SCROLLINFO si;
+        ZeroMemory(&si, sizeof(si));
+        si.cbSize = sizeof(si);
+        si.fMask = SIF_TRACKPOS;
+        si.nTrackPos = pos;
+        SetScrollInfo(hwnd, sb, &si, TRUE);
+    }
     CallWindowProcW(old_edit_proc, hwnd, msg, MAKEWPARAM(cmd, (WORD)pos), 0);
 }
 
@@ -554,11 +564,11 @@ static bool scrollbar_drag_begin(Gui *g, HWND hwnd, LPARAM lp) {
     return true;
 }
 
-static void scrollbar_drag_move(Gui *g, HWND hwnd, LPARAM lp) {
+static void scrollbar_drag_move(Gui *g, HWND hwnd, POINT sp) {
     if (scroll_drag.mode == 0) {
         POINT co = {0, 0};
         ClientToScreen(hwnd, &co);
-        POINT pt = {GET_X_LPARAM(lp) - co.x, GET_Y_LPARAM(lp) - co.y};
+        POINT pt = {sp.x - co.x, sp.y - co.y};
         bool vert = scroll_drag.sb == SB_VERT;
         SCROLLINFO si;
         si.cbSize = sizeof(si);
@@ -614,9 +624,19 @@ static LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARA
     if (g && g->dark) {
         if (msg == WM_NCLBUTTONDOWN && scrollbar_drag_begin(g, hwnd, lp)) return 0;
         if (scroll_drag.hwnd == hwnd) {
-            if (msg == WM_NCMOUSEMOVE) { scrollbar_drag_move(g, hwnd, lp); return 0; }
+            if (msg == WM_NCMOUSEMOVE) {
+                POINT sp = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                scrollbar_drag_move(g, hwnd, sp);
+                return 0;
+            }
+            if (msg == WM_MOUSEMOVE) {
+                POINT sp = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                ClientToScreen(hwnd, &sp);
+                scrollbar_drag_move(g, hwnd, sp);
+                return 0;
+            }
             if (msg == WM_TIMER && wp == EDIT_DRAG_TIMER) { scrollbar_drag_timer(g, hwnd); return 0; }
-            if (msg == WM_NCLBUTTONUP) {
+            if (msg == WM_NCLBUTTONUP || msg == WM_LBUTTONUP) {
                 if (GetCapture() == hwnd) ReleaseCapture();
                 scrollbar_drag_end(g, hwnd);
                 return 0;
