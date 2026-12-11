@@ -31,6 +31,7 @@ extern HINSTANCE g_hInstance;
 #define IDC_CONFIG_STATIC 1016
 #define IDC_ICON_STATIC 1017
 #define IDC_APPS_HINT_STATIC 1018
+#define IDC_CREDIT_STATIC 1020
 #define IDC_DOMAINS_HINT_STATIC 1021
 #define IDC_SEPARATOR 1023
 
@@ -151,6 +152,7 @@ typedef struct {
     HWND save_button;
     HWND title_static;
     HWND subtitle_static;
+    HWND credit_static;
     HWND config_static;
     HWND icon_static;
     HWND apps_hint_static;
@@ -184,6 +186,7 @@ typedef struct {
     HFONT font_small;
     HFONT font_status;
     HFONT font_tick;
+    HFONT font_link;
     HBRUSH bg_brush;
     COLORREF status_color;
     bool exiting;
@@ -256,6 +259,12 @@ static LRESULT CALLBACK container_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         /* Walk widgets forward commands/notifications to their parent chain,
          * so buttons nested in composites still reach the form handler. */
         return SendMessageW(GetAncestor(hwnd, GA_ROOT), msg, wp, lp);
+    case WM_SETCURSOR:
+        if (g && GetDlgCtrlID((HWND)wp) == IDC_CREDIT_STATIC) {
+            SetCursor(LoadCursorW(NULL, (LPCWSTR)(INT_PTR)IDC_HAND));
+            return TRUE;
+        }
+        break;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -626,6 +635,9 @@ static WLItem *build_layout_tree(Gui *g) {
     WLItem *subtitle = wl_static(L"按应用与域名转发 TCP 流量", g->font_normal, ALIGN_H_NEAR_V_CENTER, dpi);
     wl_bind(subtitle, g->subtitle_static);
     wl_item_add(titlebox, subtitle);
+    WLItem *credit = wl_static(L"by super1207", g->font_link, ALIGN_H_NEAR_V_CENTER, dpi);
+    wl_bind(credit, g->credit_static);
+    wl_item_add(titlebox, credit);
     wl_item_add(header, titlebox);
     WLItem *status = wl_static(L"已停止", g->font_status, ALIGN_H_FAR_V_CENTER, dpi);
     wl_bind(status, g->status_static);
@@ -822,6 +834,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SetBkMode(hdc, TRANSPARENT);
         if (id == IDC_STATUS_STATIC || id == IDC_STATUS_TICK_STATIC) SetTextColor(hdc, g->status_color);
         else if (id == IDC_TITLE_STATIC) SetTextColor(hdc, RGB(0x1D, 0x27, 0x35));
+        else if (id == IDC_CREDIT_STATIC) SetTextColor(hdc, RGB(0x1A, 0x6F, 0xC9));
         else if (id == IDC_CONFIG_STATIC) SetTextColor(hdc, RGB(0x8A, 0x96, 0xA6));
         else if (id == IDC_SUBTITLE_STATIC || id == IDC_APPS_HINT_STATIC ||
                  id == IDC_DOMAINS_HINT_STATIC)
@@ -848,6 +861,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == IDC_SAVE_BUTTON) do_save(g);
         else if (id == IDC_START_BUTTON) do_start_stop(g);
         else if (id == IDC_CHOOSE_EXE) do_choose_exe(g);
+        else if (id == IDC_CREDIT_STATIC && HIWORD(wp) == STN_CLICKED)
+            ShellExecuteW(g->hwnd, L"open", L"https://github.com/super1207/myappnetc", NULL, NULL, SW_SHOWNORMAL);
         else if (id == ID_TRAY_OPEN) restore_window(g);
         else if (id == ID_TRAY_TOGGLE) do_start_stop(g);
         else if (id == ID_TRAY_EXIT) do_exit(g);
@@ -932,6 +947,7 @@ static bool create_controls(Gui *g, const ManagerState *initial, char *err, size
                                      (HMENU)(INT_PTR)IDC_ICON_STATIC, g_hInstance, g);
     g->title_static = make_static(g->title_composite, IDC_TITLE_STATIC, L"MyAppNet", g->font_title, 0);
     g->subtitle_static = make_static(g->title_composite, IDC_SUBTITLE_STATIC, L"按应用与域名转发 TCP 流量", g->font_normal, 0);
+    g->credit_static = make_static(g->title_composite, IDC_CREDIT_STATIC, L"by super1207", g->font_link, 0);
     g->status_static = make_static(g->header_composite, IDC_STATUS_STATIC, L"已停止", g->font_status, SS_RIGHT);
     g->status_tick_static = make_static(g->header_composite, IDC_STATUS_TICK_STATIC, L"✓", g->font_tick, SS_CENTER | SS_CENTERIMAGE);
     g->separator = make_container(g->root_composite, IDC_SEPARATOR);
@@ -1149,6 +1165,15 @@ int run_desktop(Manager *mgr, char *err, size_t errlen) {
     g.font_small = make_font(L"Microsoft YaHei UI", 8, false, g.dpi);
     g.font_status = make_font(L"Microsoft YaHei UI", 10, true, g.dpi);
     g.font_tick = make_font(L"Microsoft YaHei UI", 20, true, g.dpi);
+    g.font_link = g.font_small;
+    {
+        LOGFONTW lf;
+        if (g.font_small && GetObjectW(g.font_small, sizeof(lf), &lf)) {
+            lf.lfUnderline = TRUE;
+            HFONT link = CreateFontIndirectW(&lf);
+            if (link) g.font_link = link;
+        }
+    }
     g.bg_brush = CreateSolidBrush(RGB(0xF4, 0xF6, 0xFA));
     DWORD win_style = WS_OVERLAPPEDWINDOW | WS_CLIPSIBLINGS;
     DWORD win_exstyle = WS_EX_CONTROLPARENT;
@@ -1253,6 +1278,7 @@ int run_desktop(Manager *mgr, char *err, size_t errlen) {
     if (g.font_small) DeleteObject(g.font_small);
     if (g.font_status) DeleteObject(g.font_status);
     if (g.font_tick) DeleteObject(g.font_tick);
+    if (g.font_link && g.font_link != g.font_small) DeleteObject(g.font_link);
     if (g.bg_brush) DeleteObject(g.bg_brush);
     if (g.app_icon_small && g.app_icon_small != g.app_icon &&
         g.app_icon_small != g.app_icon_large)
