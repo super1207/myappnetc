@@ -34,12 +34,6 @@ void user_config_set_socks5(UserConfig *c, const char *s) {
     free(c->socks5);
     c->socks5 = xstrdup(s);
 }
-UserConfig user_config_default(void) {
-    UserConfig c;
-    user_config_init(&c);
-    strcpy(c.socks5, "127.0.0.1:1080");
-    return c;
-}
 
 static StrList clean_list(const StrList *in) {
     StrList out; sl_init(&out);

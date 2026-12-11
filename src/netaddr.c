@@ -165,8 +165,6 @@ bool ip_parse(const char *s, IpAddr *out) {
 }
 
 bool ip_is_valid(const IpAddr *a) { return a && (a->family == 4 || a->family == 6); }
-bool ip_is4(const IpAddr *a) { return a->family == 4; }
-bool ip_is6(const IpAddr *a) { return a->family == 6; }
 bool ip_is4in6(const IpAddr *a) {
     if (a->family != 6) return false;
     for (int i = 0; i < 10; i++) if (a->bytes[i] != 0) return false;

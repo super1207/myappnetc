@@ -102,14 +102,6 @@ void sl_copy_into(StrList *dst, const StrList *src) {
     sl_init(dst);
     for (size_t i = 0; i < src->len; i++) sl_push(dst, src->items[i]);
 }
-char *sl_join(const StrList *l, const char *sep) {
-    StrBuf b; sb_init(&b);
-    for (size_t i = 0; i < l->len; i++) {
-        if (i) sb_puts(&b, sep);
-        sb_puts(&b, l->items[i]);
-    }
-    return sb_finish(&b);
-}
 
 /* ---- UTF-8 ---- */
 int utf8_decode(const char *s, uint32_t *cp) {
@@ -153,19 +145,6 @@ int utf8_encode(uint32_t cp, char out[4]) {
     out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
     out[3] = (char)(0x80 | (cp & 0x3F));
     return 4;
-}
-bool utf8_valid(const char *s) {
-    while (*s) {
-        uint32_t cp;
-        unsigned char lead = (unsigned char)*s;
-        int n = utf8_decode(s, &cp);
-        if (cp == 0xFFFD && lead >= 0x80) {
-            /* a legitimately encoded U+FFFD is 3 bytes and decodes to >=2 */
-            if (n < 2) return false;
-        }
-        s += n;
-    }
-    return true;
 }
 
 WCHAR *utf8_to_wide(const char *s) {
@@ -257,12 +236,6 @@ char *lower_dup(const char *s) {
     return sb_finish(&b);
 }
 
-void lower_inplace_utf8(char *s) {
-    char *d = lower_dup(s);
-    strcpy(s, d);
-    free(d);
-}
-
 bool equal_fold(const char *a, const char *b) {
     const char *pa = a, *pb = b;
     for (;;) {
@@ -299,10 +272,6 @@ bool ascii_equal_fold(const char *a, const char *b) {
     }
     return *a == *b;
 }
-void ascii_lower_inplace(char *s) {
-    for (; *s; s++) *s = (char)tolower((unsigned char)*s);
-}
-char *trim_space_ascii_dup(const char *s) { return trim_space(s); }
 
 bool contains_any(const char *s, const char *chars) {
     for (; *s; s++)

@@ -10,7 +10,6 @@ void sock_init_once(void) {
         WSAStartup(MAKEWORD(2, 2), &wsa);
     }
 }
-bool sock_valid(SOCKET s) { return s != INVALID_SOCKET; }
 
 void reset_tcp(SOCKET s) {
     if (s == INVALID_SOCKET) return;
@@ -20,8 +19,6 @@ void reset_tcp(SOCKET s) {
     setsockopt(s, SOL_SOCKET, SO_LINGER, (const char *)&lo, sizeof(lo));
     closesocket(s);
 }
-
-bool sock_is_timeout(int wsa_err) { return wsa_err == WSAETIMEDOUT; }
 
 void sock_format_error(char *err, size_t errlen, int wsa_err) {
     /* Winsock error text via FormatMessage */

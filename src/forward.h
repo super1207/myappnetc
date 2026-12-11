@@ -25,8 +25,6 @@ int forwarder_handle(void *ctx, HANDLE cancel_event, SOCKET conn,
                      const AddrPort *target, char *err, size_t errlen);
 
 /* Test helpers mirroring readAndSniff / dialSOCKS5 (forward.go). */
-int read_and_sniff(SOCKET conn, int timeout_ms, uint8_t **prefix_out, size_t *len_out,
-                   char **host_out, char *err, size_t errlen);
 int read_and_sniff_cancel(HANDLE cancel_event, SOCKET conn, int timeout_ms,
                           uint8_t **prefix_out, size_t *len_out,
                           char **host_out, char *err, size_t errlen);

@@ -242,25 +242,6 @@ JsonVal *json_parse_one(const char *text, const char **end_out, char *err, size_
     return v;
 }
 
-JsonVal *json_parse(const char *text, char *err, size_t errlen) {
-    const char *end = NULL;
-    JsonVal *v = json_parse_one(text, &end, err, errlen);
-    if (!v) return NULL;
-    while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') end++;
-    if (*end) {
-        set_err(err, errlen, "trailing data after JSON value");
-        json_free(v);
-        return NULL;
-    }
-    return v;
-}
-
-const JsonVal *json_obj_get_exact(const JsonVal *obj, const char *key) {
-    if (!obj || obj->type != J_OBJECT) return NULL;
-    for (size_t i = obj->plen; i-- > 0;)
-        if (strcmp(obj->pairs[i].key, key) == 0) return obj->pairs[i].value;
-    return NULL;
-}
 const JsonVal *json_obj_get_fold(const JsonVal *obj, const char *key) {
     /* Sequential assignment like encoding/json: the last pair whose key
      * matches exactly or case-insensitively wins. */

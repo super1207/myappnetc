@@ -6,7 +6,6 @@
 #include <ctype.h>
 
 const char *const DIVERT_LOG_READY = "ready: apps=%v targets=%v SOCKS5=%s TCP relay=%d (IPv4 + IPv6)";
-const char *const DIVERT_LOG_ROUTE = "proxy route=%s %s -> %s";
 const char *const DIVERT_LOG_CLOSED = "closed %s: %v";
 const char *const DIVERT_LOG_BYPASSED = "new connections bypassed: owner=%d queue=%d timeout=%d mapping=%d cache_exhausted=%d";
 
@@ -182,13 +181,6 @@ void divert_log_ready(DivertProxy *p) {
     p->logger(p->logger_ctx, DIVERT_LOG_READY, apps, targets, p->socks5, port, NULL);
     free(apps);
     free(targets);
-}
-void divert_log_route_conn(DivertProxy *p, const char *route, const AddrPort *local, const AddrPort *remote) {
-    if (!p->logger) return;
-    char ls[160], rs[160];
-    addrport_format(local, ls, sizeof(ls));
-    addrport_format(remote, rs, sizeof(rs));
-    p->logger(p->logger_ctx, DIVERT_LOG_ROUTE, route, ls, rs, NULL, NULL);
 }
 void divert_log_closed(DivertProxy *p, const AddrPort *remote, const char *err) {
     if (!p->logger) return;
@@ -470,7 +462,6 @@ void divert_free(DivertProxy *p) {
 }
 
 HANDLE divert_ready_event(DivertProxy *p) { return p->ready_event; }
-HANDLE divert_cancel_event(DivertProxy *p) { return p->cancel_event; }
 void divert_cancel(DivertProxy *p) { SetEvent(p->cancel_event); }
 
 int divert_run(DivertProxy *p, char *err, size_t errlen) {

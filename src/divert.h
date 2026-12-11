@@ -72,7 +72,6 @@ void divert_free(DivertProxy *p);
  * A proxy can run once; second run fails with "app-divert Proxy can only run once"-equivalent. */
 int divert_run(DivertProxy *p, char *err, size_t errlen);
 HANDLE divert_ready_event(DivertProxy *p);  /* signaled once listeners+loops started */
-HANDLE divert_cancel_event(DivertProxy *p);
 void divert_cancel(DivertProxy *p);
 
 /* Test/host introspection (mirrors Go package-private cfg access used by tests):

@@ -635,15 +635,6 @@ WLItem *wl_imageview(HICON icon, int dpi) {
     return i;
 }
 
-WLItem *wl_spacer(void) {
-    WLItem *i = wl_item_new(WL_ITEM_SPACER);
-    i->has_ideal_sizer = true;
-    i->has_min_sizer = true;
-    i->ideal_size = wlsize(0, 0); /* set by caller via dpi: 100x100 @96dpi */
-    i->min_size_calc = wlsize(0, 0);
-    return i;
-}
-
 WLItem *wl_box(int orientation, WLMargins margins96, int spacing96) {
     WLItem *i = wl_item_new(WL_ITEM_BOX);
     i->orientation = orientation;

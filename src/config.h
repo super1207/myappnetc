@@ -16,7 +16,6 @@ void user_config_init(UserConfig *c);
 void user_config_free(UserConfig *c);
 void user_config_copy(UserConfig *dst, const UserConfig *src);
 void user_config_set_socks5(UserConfig *c, const char *s);
-UserConfig user_config_default(void);
 
 char *default_config_path(char *err, size_t errlen); /* caller frees */
 int load_user_config(const char *path, UserConfig *out, char *err, size_t errlen);

@@ -33,7 +33,6 @@ int manager_shutdown(Manager *m, int timeout_ms, char *err, size_t errlen);
 void manager_reap_finished(Manager *m); /* call from GUI thread periodically */
 void manager_state(Manager *m, ManagerState *out);
 void manager_state_free(ManagerState *s);
-const char *manager_config_path(Manager *m);
 
 /* Engine-log translation (manager.go translateEngineLog). Args pre-rendered. */
 char *translate_engine_log(const char *format, const char *a1, const char *a2,

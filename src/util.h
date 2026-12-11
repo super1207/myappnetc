@@ -46,12 +46,10 @@ void sl_free(StrList *l);
 void sl_push_owned(StrList *l, char *s);      /* takes ownership */
 void sl_push(StrList *l, const char *s);      /* copies */
 void sl_copy_into(StrList *dst, const StrList *src);
-char *sl_join(const StrList *l, const char *sep); /* caller frees */
 
 /* UTF-8 helpers */
 int utf8_decode(const char *s, uint32_t *cp);          /* bytes used, 0 at end; invalid -> U+FFFD, 1 */
 int utf8_encode(uint32_t cp, char out[4]);             /* bytes used */
-bool utf8_valid(const char *s);
 WCHAR *utf8_to_wide(const char *s);                    /* caller frees with free() */
 char *wide_to_utf8(const WCHAR *w);                    /* caller frees */
 
@@ -60,7 +58,6 @@ char *trim_space(const char *s);
 bool unicode_is_space(uint32_t cp);
 
 /* Go strings.ToLower (Unicode simple lowercase; multi-char folds not produced) */
-void lower_inplace_utf8(char *s);                      /* returns new string buffer in place length may shrink? no: same-or-fewer bytes written into same buffer front */
 char *lower_dup(const char *s);
 uint32_t unicode_simple_fold(uint32_t cp);
 bool equal_fold(const char *a, const char *b);
@@ -70,8 +67,6 @@ char *trim_suffix_dup(const char *s, const char *suffix);
 
 /* ASCII helpers */
 bool ascii_equal_fold(const char *a, const char *b);
-void ascii_lower_inplace(char *s);
-char *trim_space_ascii_dup(const char *s); /* internal spaces preserved; trims ASCII + unicode spaces via trim_space actually */
 bool contains_any(const char *s, const char *chars);
 
 /* Case-insensitive substring test on ASCII needle (needle already lowercase) */

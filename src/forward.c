@@ -81,12 +81,6 @@ int read_and_sniff_cancel(HANDLE cancel_event, SOCKET conn, int timeout_ms,
     return 0;
 }
 
-int read_and_sniff(SOCKET conn, int timeout_ms, uint8_t **prefix_out, size_t *len_out,
-                   char **host_out, char *err, size_t errlen) {
-    return read_and_sniff_cancel(NULL, conn, timeout_ms, prefix_out, len_out,
-                                 host_out, err, errlen);
-}
-
 /* Forward-version relay: clientReader = prefix bytes then conn. */
 typedef struct {
     SOCKET dst;

@@ -717,14 +717,12 @@ static void test_relay_port(void) {
     uint16_t port = 0;
     char err[512];
     CHECK(find_free_relay_port(&port, err, sizeof(err)) == 0 && port != 0, "findFree: %s", err);
-    uint16_t dummy_port = 0;
     SOCKET l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     struct sockaddr_in in;
     memset(&in, 0, sizeof(in));
     in.sin_family = AF_INET;
     in.sin_addr.s_addr = htonl(0);
     in.sin_port = htons(port);
-    (void)dummy_port;
     CHECK(bind(l, (struct sockaddr *)&in, sizeof(in)) == 0, "selected port %u not bindable", port);
     closesocket(l);
 }
@@ -734,11 +732,7 @@ static void test_translate_engine_log(void) {
                                      "[game.exe]", "[443]", "127.0.0.1:1080", "34010", NULL);
     const char *want = "转发引擎已就绪：应用 [game.exe]；目标 [443]；SOCKS5 127.0.0.1:1080；TCP 中继端口 34010（IPv4/IPv6）。";
     CHECK(strcmp(got, want) == 0, "ready translation:\n got %s\nwant %s", got, want);
-    CHECK(strstr(got, "proxy route=") == NULL && strncmp(got, "ready:", 6) != 0, "not translated");
-    free(got);
-    got = translate_engine_log("proxy route=%s %s -> %s", "default", "127.0.0.1:50000", "192.0.2.1:443", NULL, NULL);
-    want = "代理连接（default）：127.0.0.1:50000 → 192.0.2.1:443";
-    CHECK(strcmp(got, want) == 0, "route translation: got %s want %s", got, want);
+    CHECK(strncmp(got, "ready:", 6) != 0, "not translated");
     free(got);
 }
 

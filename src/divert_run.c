@@ -90,7 +90,6 @@ static DWORD WINAPI handler_thread(LPVOID arg) {
 typedef struct {
     RunCtx *run;
     SOCKET listener;
-    HANDLE accepts_done; /* unused placeholder */
 } AcceptJob;
 
 static DWORD WINAPI accept_thread(LPVOID arg) {
@@ -301,17 +300,12 @@ int divert_run_internal(DivertProxy *p, char *err, size_t errlen) {
     }
     rc.table = divert_flow_table_new(p->relay_port, p->max_connections);
     rc.matcher = divert_matcher_new(divert_proxy_select_route, p);
-    {
-        RunCtx *ctx_for_router = &rc;
-        (void)ctx_for_router;
-    }
     rc.router = divert_router_new(&p->target_set, rc.table, owner_fn, &rc, inject_adapter, &rc);
     HANDLE accepts[2] = {NULL, NULL};
     AcceptJob ajobs[2];
     for (int i = 0; i < 2; i++) {
         ajobs[i].run = &rc;
         ajobs[i].listener = listeners[i];
-        ajobs[i].accepts_done = NULL;
         accepts[i] = CreateThread(NULL, 0, accept_thread, &ajobs[i], 0, NULL);
     }
     HANDLE workers[4] = {NULL, NULL, NULL, NULL};

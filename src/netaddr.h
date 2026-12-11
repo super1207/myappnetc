@@ -30,8 +30,6 @@ bool prefix_parse(const char *s, IpPrefix *out);           /* Go netip.ParsePref
 void ip_prefix_masked(IpPrefix *p);
 
 bool ip_is_valid(const IpAddr *a);
-bool ip_is4(const IpAddr *a);
-bool ip_is6(const IpAddr *a);
 bool ip_is4in6(const IpAddr *a);
 IpAddr ip_unmap(const IpAddr *a);
 int ip_bitlen(const IpAddr *a);

@@ -119,7 +119,6 @@ WLItem *wl_button(const WCHAR *text, HFONT font, int dpi);
 WLItem *wl_lineedit(HWND hwnd_edit, HFONT font, int dpi);
 WLItem *wl_textedit(HWND hwnd_edit, HFONT font, int dpi, const WCHAR *text);
 WLItem *wl_imageview(HICON icon, int dpi);
-WLItem *wl_spacer(void);
 WLItem *wl_box(int orientation, WLMargins margins96, int spacing96);
 WLItem *wl_groupbox(const WCHAR *title, HFONT font, int dpi, WLMargins inner_margins96, int inner_spacing96);
 void wl_button_measure(WLItem *i, HWND button_hwnd);

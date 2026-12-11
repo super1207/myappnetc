@@ -134,9 +134,6 @@ char *translate_engine_log(const char *format, const char *a1, const char *a2,
     if (strcmp(format, "ready: apps=%v targets=%v SOCKS5=%s TCP relay=%d (IPv4 + IPv6)") == 0) {
         if (a1 && a2 && a3 && a4)
             return xasprintf("转发引擎已就绪：应用 %s；目标 %s；SOCKS5 %s；TCP 中继端口 %s（IPv4/IPv6）。", a1, a2, a3, a4);
-    } else if (strcmp(format, "proxy route=%s %s -> %s") == 0) {
-        if (a1 && a2 && a3)
-            return xasprintf("代理连接（%s）：%s → %s", a1, a2, a3);
     } else if (strcmp(format, "proxy domain=%s -> %s") == 0) {
         if (a1 && a2)
             return xasprintf("代理连接（default）：%s (%s)", a2, a1);
@@ -452,4 +449,3 @@ void manager_state_free(ManagerState *s) {
     free(s->config_path);
     sl_free(&s->logs);
 }
-const char *manager_config_path(Manager *m) { return m->config_path; }

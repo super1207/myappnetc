@@ -37,13 +37,11 @@ struct DivertProxy {
 };
 
 extern const char *const DIVERT_LOG_READY;
-extern const char *const DIVERT_LOG_ROUTE;
 extern const char *const DIVERT_LOG_CLOSED;
 extern const char *const DIVERT_LOG_BYPASSED;
 
 /* Log helpers used by run loop: render %v args then call logger. */
 void divert_log_ready(DivertProxy *p);
-void divert_log_route_conn(DivertProxy *p, const char *route, const AddrPort *local, const AddrPort *remote);
 void divert_log_closed(DivertProxy *p, const AddrPort *remote, const char *err);
 void divert_log_bypassed(DivertProxy *p, const uint64_t counts[5]);
 

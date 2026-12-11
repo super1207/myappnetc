@@ -24,10 +24,8 @@ struct JsonVal {
     size_t plen, pcap;
 };
 
-JsonVal *json_parse(const char *text, char *err, size_t errlen); /* one value; trailing handled by caller via json_parse_one */
 JsonVal *json_parse_one(const char *text, const char **end_out, char *err, size_t errlen);
 void json_free(JsonVal *v);
-const JsonVal *json_obj_get_exact(const JsonVal *obj, const char *key);
 const JsonVal *json_obj_get_fold(const JsonVal *obj, const char *key); /* Go encoding/json field matching: last case-insensitive match wins */
 /* Append Go-encoding/json-escaped string (with HTML escaping, as Encoder default). */
 void json_escape_into(StrBuf *b, const char *s);

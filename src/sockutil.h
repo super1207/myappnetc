@@ -7,7 +7,6 @@
 #include <ws2tcpip.h>
 
 void sock_init_once(void); /* WSAStartup (idempotent) */
-bool sock_valid(SOCKET s);
 void reset_tcp(SOCKET s); /* linger-0 close (RST) */
 int write_full(SOCKET s, const void *buf, size_t len, char *err, size_t errlen);
 int read_full(SOCKET s, void *buf, size_t len, char *err, size_t errlen);
@@ -22,6 +21,5 @@ int sock_write_full_deadline(SOCKET s, const void *buf, size_t len, HANDLE cance
                              int64_t deadline_ms, char *err, size_t errlen);
 /* Format a Go-style socket error into err (appended to prefix if given via caller). */
 void sock_format_error(char *err, size_t errlen, int wsa_err);
-bool sock_is_timeout(int wsa_err);
 
 #endif
