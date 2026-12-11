@@ -447,6 +447,10 @@ static void paint_dark_edit_nc(Gui *g, HWND hwnd) {
     int W = wr.right - wr.left, H = wr.bottom - wr.top;
     HDC hdc = GetWindowDC(hwnd);
     if (!hdc) return;
+    /* During WM_PAINT the window DC clip may exclude the NC area; allow the
+     * whole window so the scrollbar/border repaints are not clipped away. */
+    HRGN clip = CreateRectRgn(0, 0, W, H);
+    SelectClipRgn(hdc, clip);
     HBRUSH bg = theme_bg_brush(g);
     RECT band;
     SetRect(&band, 0, 0, W, cr.top); FillRect(hdc, &band, bg);
@@ -459,11 +463,13 @@ static void paint_dark_edit_nc(Gui *g, HWND hwnd) {
     DeleteObject(border);
     paint_dark_scrollbar(g, hdc, hwnd, OBJID_VSCROLL, &wr);
     paint_dark_scrollbar(g, hdc, hwnd, OBJID_HSCROLL, &wr);
+    SelectClipRgn(hdc, NULL);
+    DeleteObject(clip);
     ReleaseDC(hwnd, hdc);
 }
 
-/* The edit control occasionally repaints its scrollbar light outside
- * WM_NCPAINT (e.g. logs pane on text update); repaint dark periodically. */
+/* Backstop: the edit/theme engine occasionally repaints scrollbars light
+ * outside paint messages; repaint dark periodically while dark. */
 static DWORD WINAPI drag_repaint_thread(LPVOID arg) {
     Gui *g = (Gui *)arg;
     while (IsWindow(g->hwnd)) {
@@ -640,7 +646,15 @@ static LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARA
         if (wp == 1 && lp) DeleteObject((HGDIOBJ)lp);
         return 0;
     }
-    return CallWindowProcW(old_edit_proc, hwnd, msg, wp, lp);
+    {
+        LRESULT r = CallWindowProcW(old_edit_proc, hwnd, msg, wp, lp);
+        /* The edit also draws its scrollbars during WM_PAINT and on
+         * WM_THEMECHANGED (after our NC paint); repaint right after, in
+         * the same message, so no light frame reaches the screen. */
+        if (g && g->dark && (msg == WM_PAINT || msg == WM_THEMECHANGED))
+            paint_dark_edit_nc(g, hwnd);
+        return r;
+    }
 }
 
 static HWND make_edit(HWND parent, int id, HFONT font, DWORD style, DWORD ex) {
