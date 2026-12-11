@@ -378,15 +378,16 @@ static void theme_set_explorer(HWND h) {
  * the default edit proc, so scrolling behavior is unchanged. */
 static void paint_dark_scrollbar(Gui *g, HDC hdc, HWND hwnd, int bar_id, const RECT *wrect) {
     SCROLLBARINFO sbi;
+    ZeroMemory(&sbi, sizeof(sbi));
     sbi.cbSize = sizeof(sbi);
     if (!GetScrollBarInfo(hwnd, bar_id, &sbi)) return;
     RECT bar = sbi.rcScrollBar;
     OffsetRect(&bar, -wrect->left, -wrect->top);
     RECT thumb;
     if (bar_id == OBJID_VSCROLL)
-        SetRect(&thumb, bar.left, sbi.xyThumbTop - wrect->top, bar.right, sbi.xyThumbBottom - wrect->top);
+        SetRect(&thumb, bar.left, bar.top + sbi.xyThumbTop, bar.right, bar.top + sbi.xyThumbBottom);
     else
-        SetRect(&thumb, sbi.xyThumbTop - wrect->left, bar.top, sbi.xyThumbBottom - wrect->left, bar.bottom);
+        SetRect(&thumb, bar.left + sbi.xyThumbTop, bar.top, bar.left + sbi.xyThumbBottom, bar.bottom);
     FillRect(hdc, &bar, g->surface_dark);
     FillRect(hdc, &thumb, g->btn_dark);
     HBRUSH border = CreateSolidBrush(RGB(0x4A, 0x52, 0x61));
@@ -461,9 +462,8 @@ static void paint_dark_edit_nc(Gui *g, HWND hwnd) {
     ReleaseDC(hwnd, hdc);
 }
 
-/* During scrollbar thumb tracking the edit control redraws the thumb itself
- * (light) in a modal loop that never reaches this proc, so a small thread
- * repaints the captured edit's non-client area while a drag is in progress. */
+/* The edit control occasionally repaints its scrollbar light outside
+ * WM_NCPAINT (e.g. logs pane on text update); repaint dark periodically. */
 static DWORD WINAPI drag_repaint_thread(LPVOID arg) {
     Gui *g = (Gui *)arg;
     while (IsWindow(g->hwnd)) {
@@ -472,33 +472,169 @@ static DWORD WINAPI drag_repaint_thread(LPVOID arg) {
             for (int i = 0; i < 4; i++)
                 if (edits[i] && IsWindow(edits[i])) paint_dark_edit_nc(g, edits[i]);
         }
-        Sleep(30);
+        Sleep(50);
     }
     return 0;
 }
 
 #define EDIT_DRAG_TIMER 777
 
+/* Dark scrollbar dragging: take over scrollbar mouse handling so the edit's
+ * own tracking loop (which redraws the light thumb) never runs. Scrolling is
+ * applied by sending SB_* commands to the original edit proc. */
+typedef struct {
+    HWND hwnd;
+    int sb;      /* SB_VERT / SB_HORZ */
+    int mode;    /* 0 thumb, 1 page, 2 arrow */
+    int dir;     /* -1 / +1 */
+    RECT track;  /* client coords, between arrow buttons */
+    RECT thumb;
+    int grab;
+    int ticks;
+} ScrollDrag;
+
+static ScrollDrag scroll_drag;
+
+static void drag_send_scroll(HWND hwnd, int sb, int cmd, int pos) {
+    UINT msg = sb == SB_VERT ? WM_VSCROLL : WM_HSCROLL;
+    CallWindowProcW(old_edit_proc, hwnd, msg, MAKEWPARAM(cmd, (WORD)pos), 0);
+}
+
+static int drag_page_cmd(void) {
+    if (scroll_drag.sb == SB_VERT) return scroll_drag.dir < 0 ? SB_PAGEUP : SB_PAGEDOWN;
+    return scroll_drag.dir < 0 ? SB_PAGELEFT : SB_PAGERIGHT;
+}
+
+static int drag_line_cmd(void) {
+    if (scroll_drag.sb == SB_VERT) return scroll_drag.dir < 0 ? SB_LINEUP : SB_LINEDOWN;
+    return scroll_drag.dir < 0 ? SB_LINELEFT : SB_LINERIGHT;
+}
+
+static bool scrollbar_drag_begin(Gui *g, HWND hwnd, LPARAM lp) {
+    POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+    POINT sp = pt;
+    ClientToScreen(hwnd, &sp);
+    LRESULT ht = CallWindowProcW(old_edit_proc, hwnd, WM_NCHITTEST, 0, MAKELPARAM(sp.x, sp.y));
+    if (ht != HTVSCROLL && ht != HTHSCROLL) return false;
+    int bar_id = ht == HTVSCROLL ? OBJID_VSCROLL : OBJID_HSCROLL;
+    int sb = ht == HTVSCROLL ? SB_VERT : SB_HORZ;
+    SCROLLBARINFO sbi;
+    ZeroMemory(&sbi, sizeof(sbi));
+    sbi.cbSize = sizeof(sbi);
+    if (!GetScrollBarInfo(hwnd, bar_id, &sbi)) return false;
+    POINT co = {0, 0};
+    ClientToScreen(hwnd, &co);
+    RECT bar = sbi.rcScrollBar;
+    OffsetRect(&bar, -co.x, -co.y);
+    RECT thumb;
+    if (sb == SB_VERT)
+        SetRect(&thumb, bar.left, bar.top + sbi.xyThumbTop, bar.right, bar.top + sbi.xyThumbBottom);
+    else
+        SetRect(&thumb, bar.left + sbi.xyThumbTop, bar.top, bar.left + sbi.xyThumbBottom, bar.bottom);
+    int b = sbi.dxyLineButton;
+    RECT track = bar;
+    if (sb == SB_VERT) { track.top += b; track.bottom -= b; }
+    else { track.left += b; track.right -= b; }
+    RECT a1, a2;
+    if (sb == SB_VERT) {
+        SetRect(&a1, bar.left, bar.top, bar.right, bar.top + b);
+        SetRect(&a2, bar.left, bar.bottom - b, bar.right, bar.bottom);
+    } else {
+        SetRect(&a1, bar.left, bar.top, bar.left + b, bar.bottom);
+        SetRect(&a2, bar.right - b, bar.top, bar.right, bar.bottom);
+    }
+    memset(&scroll_drag, 0, sizeof(scroll_drag));
+    scroll_drag.hwnd = hwnd;
+    scroll_drag.sb = sb;
+    scroll_drag.track = track;
+    scroll_drag.thumb = thumb;
+    int mp = sb == SB_VERT ? pt.y : pt.x;
+    if (PtInRect(&a1, pt)) { scroll_drag.mode = 2; scroll_drag.dir = -1; }
+    else if (PtInRect(&a2, pt)) { scroll_drag.mode = 2; scroll_drag.dir = 1; }
+    else if (PtInRect(&thumb, pt)) {
+        scroll_drag.mode = 0;
+        scroll_drag.grab = mp - (sb == SB_VERT ? thumb.top : thumb.left);
+    } else {
+        scroll_drag.mode = 1;
+        scroll_drag.dir = mp < (sb == SB_VERT ? thumb.top : thumb.left) ? -1 : 1;
+    }
+    SetCapture(hwnd);
+    SetCursor(LoadCursorW(NULL, (LPCWSTR)(INT_PTR)(sb == SB_VERT ? IDC_SIZENS : IDC_SIZEWE)));
+    SetTimer(hwnd, EDIT_DRAG_TIMER, 15, NULL);
+    if (scroll_drag.mode == 1) drag_send_scroll(hwnd, sb, drag_page_cmd(), 0);
+    else if (scroll_drag.mode == 2) drag_send_scroll(hwnd, sb, drag_line_cmd(), 0);
+    paint_dark_edit_nc(g, hwnd);
+    return true;
+}
+
+static void scrollbar_drag_move(Gui *g, HWND hwnd, LPARAM lp) {
+    if (scroll_drag.mode == 0) {
+        POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        bool vert = scroll_drag.sb == SB_VERT;
+        SCROLLINFO si;
+        si.cbSize = sizeof(si);
+        si.fMask = SIF_ALL;
+        if (GetScrollInfo(hwnd, scroll_drag.sb, &si)) {
+            int range = si.nMax - si.nMin + 1;
+            int native_movable = range - (int)si.nPage;
+            int track_len = vert ? scroll_drag.track.bottom - scroll_drag.track.top
+                                 : scroll_drag.track.right - scroll_drag.track.left;
+            int thumb_len = vert ? scroll_drag.thumb.bottom - scroll_drag.thumb.top
+                                 : scroll_drag.thumb.right - scroll_drag.thumb.left;
+            int movable = track_len - thumb_len;
+            if (native_movable > 0 && movable > 0) {
+                int mp = vert ? pt.y : pt.x;
+                int t0 = vert ? scroll_drag.track.top : scroll_drag.track.left;
+                int new_pos = si.nMin + (mp - t0 - scroll_drag.grab) * native_movable / movable;
+                int max_pos = si.nMax - (int)si.nPage;
+                if (new_pos < si.nMin) new_pos = si.nMin;
+                if (new_pos > max_pos) new_pos = max_pos;
+                drag_send_scroll(hwnd, scroll_drag.sb, SB_THUMBTRACK, new_pos);
+            }
+        }
+    }
+    SetCursor(LoadCursorW(NULL, (LPCWSTR)(INT_PTR)(scroll_drag.sb == SB_VERT ? IDC_SIZENS : IDC_SIZEWE)));
+    paint_dark_edit_nc(g, hwnd);
+}
+
+static void scrollbar_drag_timer(Gui *g, HWND hwnd) {
+    scroll_drag.ticks++;
+    if (scroll_drag.mode == 2 && scroll_drag.ticks > 25 && scroll_drag.ticks % 3 == 0)
+        drag_send_scroll(hwnd, scroll_drag.sb, drag_line_cmd(), 0);
+    else if (scroll_drag.mode == 1 && scroll_drag.ticks > 25 && scroll_drag.ticks % 12 == 0)
+        drag_send_scroll(hwnd, scroll_drag.sb, drag_page_cmd(), 0);
+    paint_dark_edit_nc(g, hwnd);
+}
+
+static void scrollbar_drag_end(Gui *g, HWND hwnd) {
+    KillTimer(hwnd, EDIT_DRAG_TIMER);
+    memset(&scroll_drag, 0, sizeof(scroll_drag));
+    paint_dark_edit_nc(g, hwnd);
+}
+
 static LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (!old_edit_proc) return DefWindowProcW(hwnd, msg, wp, lp);
-    if (msg == WM_LBUTTONDOWN) SetTimer(hwnd, EDIT_DRAG_TIMER, 15, NULL);
-    LRESULT r = CallWindowProcW(old_edit_proc, hwnd, msg, wp, lp);
     HWND root = GetAncestor(hwnd, GA_ROOT);
     Gui *g = root ? (Gui *)GetWindowLongPtrW(root, GWLP_USERDATA) : NULL;
-    if (!g || !g->dark) {
-        if (msg == WM_LBUTTONUP || msg == WM_CANCELMODE) KillTimer(hwnd, EDIT_DRAG_TIMER);
-        return r;
+    if (g && g->dark) {
+        if (msg == WM_LBUTTONDOWN && scrollbar_drag_begin(g, hwnd, lp)) return 0;
+        if (scroll_drag.hwnd == hwnd) {
+            if (msg == WM_MOUSEMOVE) { scrollbar_drag_move(g, hwnd, lp); return 0; }
+            if (msg == WM_TIMER && wp == EDIT_DRAG_TIMER) { scrollbar_drag_timer(g, hwnd); return 0; }
+            if (msg == WM_LBUTTONUP) {
+                if (GetCapture() == hwnd) ReleaseCapture();
+                scrollbar_drag_end(g, hwnd);
+                return 0;
+            }
+            if (msg == WM_CAPTURECHANGED) {
+                KillTimer(hwnd, EDIT_DRAG_TIMER);
+                memset(&scroll_drag, 0, sizeof(scroll_drag));
+                return 0;
+            }
+        }
     }
-    bool dragging = (GetCapture() == hwnd);
-    /* During scrollbar thumb tracking the edit redraws the thumb itself
-     * (light) without WM_NCPAINT; repaint on timer/mouse-move while captured. */
-    if (msg == WM_NCPAINT || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
-        (msg == WM_MOUSEMOVE && dragging) ||
-        (msg == WM_TIMER && wp == EDIT_DRAG_TIMER))
-        paint_dark_edit_nc(g, hwnd);
-    if (msg == WM_LBUTTONUP || msg == WM_CANCELMODE ||
-        (msg == WM_TIMER && wp == EDIT_DRAG_TIMER && !dragging))
-        KillTimer(hwnd, EDIT_DRAG_TIMER);
+    LRESULT r = CallWindowProcW(old_edit_proc, hwnd, msg, wp, lp);
+    if (g && g->dark && msg == WM_NCPAINT) paint_dark_edit_nc(g, hwnd);
     return r;
 }
 
@@ -791,7 +927,7 @@ static void do_toggle_theme(Gui *g) {
     refresh_state_ui(g, &state);
     manager_state_free(&state);
     RedrawWindow(g->hwnd, NULL, NULL,
-                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+                 RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
 }
 
 static void poll_tick(Gui *g) {
