@@ -14,6 +14,7 @@
 extern HINSTANCE g_hInstance;
 
 #define IDI_APPICON_RES 1
+#define APP_VERSION L"v1.0.0"
 
 /* Control ids (parent chain mirrors Walk: main window -> clientComposite ->
  * group/composite containers -> real Win32 controls). */
@@ -635,7 +636,7 @@ static WLItem *build_layout_tree(Gui *g) {
     WLItem *subtitle = wl_static(L"按应用与域名转发 TCP 流量", g->font_normal, ALIGN_H_NEAR_V_CENTER, dpi);
     wl_bind(subtitle, g->subtitle_static);
     wl_item_add(titlebox, subtitle);
-    WLItem *credit = wl_static(L"by super1207", g->font_link, ALIGN_H_NEAR_V_CENTER, dpi);
+    WLItem *credit = wl_static(L"by super1207 · " APP_VERSION, g->font_link, ALIGN_H_NEAR_V_CENTER, dpi);
     wl_bind(credit, g->credit_static);
     wl_item_add(titlebox, credit);
     wl_item_add(header, titlebox);
@@ -947,7 +948,7 @@ static bool create_controls(Gui *g, const ManagerState *initial, char *err, size
                                      (HMENU)(INT_PTR)IDC_ICON_STATIC, g_hInstance, g);
     g->title_static = make_static(g->title_composite, IDC_TITLE_STATIC, L"MyAppNet", g->font_title, 0);
     g->subtitle_static = make_static(g->title_composite, IDC_SUBTITLE_STATIC, L"按应用与域名转发 TCP 流量", g->font_normal, 0);
-    g->credit_static = make_static(g->title_composite, IDC_CREDIT_STATIC, L"by super1207", g->font_link, 0);
+    g->credit_static = make_static(g->title_composite, IDC_CREDIT_STATIC, L"by super1207 · " APP_VERSION, g->font_link, 0);
     g->status_static = make_static(g->header_composite, IDC_STATUS_STATIC, L"已停止", g->font_status, SS_RIGHT);
     g->status_tick_static = make_static(g->header_composite, IDC_STATUS_TICK_STATIC, L"✓", g->font_tick, SS_CENTER | SS_CENTERIMAGE);
     g->separator = make_container(g->root_composite, IDC_SEPARATOR);
