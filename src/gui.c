@@ -462,6 +462,20 @@ static void paint_dark_edit_nc(Gui *g, HWND hwnd) {
     ReleaseDC(hwnd, hdc);
 }
 
+/* Backstop for stray light scrollbar repaints outside paint messages. */
+static DWORD WINAPI drag_repaint_thread(LPVOID arg) {
+    Gui *g = (Gui *)arg;
+    while (IsWindow(g->hwnd)) {
+        if (g->dark) {
+            HWND edits[4] = {g->apps_edit, g->socks_edit, g->domains_edit, g->logs_edit};
+            for (int i = 0; i < 4; i++)
+                if (edits[i] && IsWindow(edits[i])) paint_dark_edit_nc(g, edits[i]);
+        }
+        Sleep(50);
+    }
+    return 0;
+}
+
 #define EDIT_DRAG_TIMER 777
 
 /* Dark scrollbar dragging: take over scrollbar mouse handling so the edit's
@@ -1739,6 +1753,7 @@ int run_desktop(Manager *mgr, char *err, size_t errlen) {
      * edit (the Z-order default would pick the last created button). */
     SetFocus(g.apps_edit);
     SetTimer(hwnd, 1, 400, NULL);
+    HANDLE drag_thread = CreateThread(NULL, 0, drag_repaint_thread, &g, 0, NULL);
     poll_tick(&g);
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
@@ -1749,6 +1764,10 @@ int run_desktop(Manager *mgr, char *err, size_t errlen) {
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+    }
+    if (drag_thread) {
+        WaitForSingleObject(drag_thread, INFINITE);
+        CloseHandle(drag_thread);
     }
     manager_reap_finished(mgr);
     char serr[1024];
