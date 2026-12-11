@@ -480,6 +480,45 @@ static char *join_logs_utf8(const StrList *logs) {
     return sb_finish(&b);
 }
 
+/* The tick is not part of the Walk layout tree: the header's FAR-aligned
+ * status item absorbs leftover width (SS_RIGHT puts its text at the right
+ * edge), so a second FAR item would be pushed away from the text. Place the
+ * tick manually just left of the status text instead. */
+static void position_status_tick(Gui *g) {
+    if (!g->status_static || !g->status_tick_static || !g->font_status || !g->font_tick)
+        return;
+    RECT sr;
+    if (!GetWindowRect(g->status_static, &sr)) return;
+    HDC hdc = GetDC(NULL);
+    if (!hdc) return;
+    WCHAR buf[256];
+    int len = GetWindowTextW(g->status_static, buf, ARRAYSIZE(buf));
+    SIZE sz = {0, 0};
+    HGDIOBJ old = SelectObject(hdc, g->font_status);
+    if (len > 0) GetTextExtentPoint32W(hdc, buf, len, &sz);
+    SelectObject(hdc, g->font_tick);
+    WCHAR tickbuf[4];
+    int tlen = GetWindowTextW(g->status_tick_static, tickbuf, ARRAYSIZE(tickbuf));
+    SIZE tsz = {0, 0};
+    if (tlen > 0) GetTextExtentPoint32W(hdc, tickbuf, tlen, &tsz);
+    TEXTMETRICW tm;
+    int tick_h = tsz.cy;
+    if (GetTextMetricsW(hdc, &tm)) tick_h = tm.tmHeight;
+    SelectObject(hdc, old);
+    ReleaseDC(NULL, hdc);
+    int tick_w = tsz.cx + 8;
+    if (tick_w <= 4 || tick_h <= 0) return;
+    POINT pt;
+    pt.x = sr.right - sz.cx - 8 - tick_w;
+    pt.y = (sr.top + sr.bottom) / 2 - tick_h / 2;
+    HWND parent = GetParent(g->status_tick_static);
+    if (parent) ScreenToClient(parent, &pt);
+    /* HWND_TOP: the wide status rect overlaps the tick; keep the tick above
+     * it so WS_CLIPSIBLINGS does not clip the glyph away. */
+    SetWindowPos(g->status_tick_static, HWND_TOP, pt.x, pt.y, tick_w, tick_h,
+                 SWP_NOACTIVATE);
+}
+
 static void refresh_state_ui(Gui *g, const ManagerState *state) {
     const char *status_str = manager_status_string(state->status);
     char *label = status_label_text(status_str);
@@ -508,6 +547,7 @@ static void refresh_state_ui(Gui *g, const ManagerState *state) {
     free(full);
     set_text_utf8(g->status_tick_static, state->status == MGR_ERROR ? "✗" : "✓");
     InvalidateRect(g->status_tick_static, NULL, TRUE);
+    position_status_tick(g);
     bool active = state->status == MGR_RUNNING || state->status == MGR_STARTING || state->status == MGR_STOPPING;
     set_text_utf8(g->start_button, active ? "停止代理" : "启动代理");
     EnableWindow(g->start_button, state->status != MGR_STOPPING);
@@ -587,9 +627,6 @@ static WLItem *build_layout_tree(Gui *g) {
     wl_bind(subtitle, g->subtitle_static);
     wl_item_add(titlebox, subtitle);
     wl_item_add(header, titlebox);
-    WLItem *tick = wl_static(L"✓", g->font_tick, ALIGN_H_FAR_V_CENTER, dpi);
-    wl_bind(tick, g->status_tick_static);
-    wl_item_add(header, tick);
     WLItem *status = wl_static(L"已停止", g->font_status, ALIGN_H_FAR_V_CENTER, dpi);
     wl_bind(status, g->status_static);
     wl_item_add(header, status);
@@ -709,6 +746,7 @@ static void do_layout(Gui *g) {
     wl_apply(g->layout_root);
     wl_ctx_free(&ctx);
     if (hdc) ReleaseDC(g->hwnd, hdc);
+    position_status_tick(g);
 }
 
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -895,7 +933,7 @@ static bool create_controls(Gui *g, const ManagerState *initial, char *err, size
     g->title_static = make_static(g->title_composite, IDC_TITLE_STATIC, L"MyAppNet", g->font_title, 0);
     g->subtitle_static = make_static(g->title_composite, IDC_SUBTITLE_STATIC, L"按应用与域名转发 TCP 流量", g->font_normal, 0);
     g->status_static = make_static(g->header_composite, IDC_STATUS_STATIC, L"已停止", g->font_status, SS_RIGHT);
-    g->status_tick_static = make_static(g->header_composite, IDC_STATUS_TICK_STATIC, L"✓", g->font_tick, SS_CENTER);
+    g->status_tick_static = make_static(g->header_composite, IDC_STATUS_TICK_STATIC, L"✓", g->font_tick, SS_CENTER | SS_CENTERIMAGE);
     g->separator = make_container(g->root_composite, IDC_SEPARATOR);
 
     g->apps_groupbox = make_groupbox(g->root_composite, IDC_APPS_GROUPBOX, L"应用程序", g->font_bold, &g->apps_groupbox_btn);
