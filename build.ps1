@@ -54,5 +54,5 @@ $appSources = (Get-ChildItem (Join-Path $project 'src\*.c') | ForEach-Object { $
 Invoke-BuildCmd "rc /nologo /fo `"$build\myappnet.res`" `"$project\myappnet.rc`""
 
 $appExe = Join-Path $build 'myappnet.exe'
-Invoke-BuildCmd "cl $common /Fo`"$objApp/`" /Fd`"$build\myappnet.pdb`" $appSources `"$build\myappnet.res`" /Fe:`"$appExe`" /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib ws2_32.lib iphlpapi.lib advapi32.lib comdlg32.lib shell32.lib"
+Invoke-BuildCmd "cl $common /Fo`"$objApp/`" /Fd`"$build\myappnet.pdb`" $appSources `"$build\myappnet.res`" /Fe:`"$appExe`" /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib ws2_32.lib iphlpapi.lib advapi32.lib comdlg32.lib shell32.lib ole32.lib oleaut32.lib taskschd.lib"
 Write-Host "Built $appExe"

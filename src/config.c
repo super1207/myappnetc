@@ -33,6 +33,7 @@ void user_config_copy(UserConfig *dst, const UserConfig *src) {
     dst->windivert_priority = src->windivert_priority;
     dst->relay_port = src->relay_port;
     dst->allow_unknown_direct = src->allow_unknown_direct;
+    dst->auto_start_proxy = src->auto_start_proxy;
     dst->dark_theme = src->dark_theme;
     dst->legacy_filters_cleared = src->legacy_filters_cleared;
 }
@@ -189,7 +190,7 @@ int load_user_config(const char *path, UserConfig *out, char *err, size_t errlen
         set_err(err, errlen, "解析配置文件失败：json: cannot unmarshal into UserConfig");
         rc = -1;
     } else {
-        static const char *allowed[] = {"apps", "socks5", "domains", "relay_port", "windivert_priority", "theme", "allow_unknown_direct", "target_ips", "target_ports"};
+        static const char *allowed[] = {"apps", "socks5", "domains", "relay_port", "windivert_priority", "theme", "auto_start_proxy", "allow_unknown_direct", "target_ips", "target_ports"};
         for (size_t i = 0; i < root->plen && rc == 0; i++) {
             bool known = false;
             for (size_t k = 0; k < sizeof(allowed) / sizeof(allowed[0]); k++)
@@ -247,6 +248,12 @@ int load_user_config(const char *path, UserConfig *out, char *err, size_t errlen
                 set_err(err, errlen, "windivert_priority 必须是 -30000 到 30000 之间的整数");
                 rc = -1;
             } else cfg.windivert_priority = (int)priority;
+        }
+        if (rc == 0 && (v = json_obj_get_fold(root, "auto_start_proxy")) != NULL) {
+            if (v->type != J_BOOL) {
+                set_err(err, errlen, "auto_start_proxy 必须是布尔值");
+                rc = -1;
+            } else cfg.auto_start_proxy = v->boolean;
         }
         if (rc == 0 && (v = json_obj_get_fold(root, "allow_unknown_direct")) != NULL) {
             if (v->type != J_BOOL) {
@@ -363,6 +370,7 @@ int save_user_config(const char *path, const UserConfig *cfg_in, char *err, size
     }
     if (cfg.windivert_priority != DEFAULT_WINDIVERT_PRIORITY)
         sb_printf(&b, ",\n  \"windivert_priority\": %d", cfg.windivert_priority);
+    if (cfg.auto_start_proxy) sb_puts(&b, ",\n  \"auto_start_proxy\": true");
     if (cfg.allow_unknown_direct) sb_puts(&b, ",\n  \"allow_unknown_direct\": true");
     if (cfg.dark_theme) {
         sb_puts(&b, ",\n  \"theme\": \"dark\"");

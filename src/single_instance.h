@@ -3,6 +3,7 @@
 
 #include "util.h"
 
+uint64_t instance_path_hash(void);
 bool acquire_single_instance(void);
 
 void release_single_instance(void);

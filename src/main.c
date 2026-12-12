@@ -8,13 +8,14 @@ HINSTANCE g_hInstance = NULL;
 
 int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int nCmdShow) {
     (void)hPrevInstance;
-    (void)lpCmdLine;
+    bool tray_start = lpCmdLine && lstrcmpiW(lpCmdLine, L"--tray") == 0;
     (void)nCmdShow;
     g_hInstance = hInstance;
     sock_init_once();
     char err[2048] = {0};
     if (!acquire_single_instance()) {
         DWORD error = GetLastError();
+        if (tray_start && error == ERROR_ALREADY_EXISTS) return 0;
         if (error == ERROR_ALREADY_EXISTS) {
             show_notice("MyAppNet", "此路径下的 MyAppNet 已在运行。\n\n如果看不到窗口，请检查系统托盘：右键图标可打开主窗口或退出。");
         } else {
@@ -38,7 +39,7 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmd
     }
     char rerr[2048];
     rerr[0] = 0;
-    if (run_desktop(manager, rerr, sizeof(rerr)) != 0) {
+    if (run_desktop(manager, tray_start, rerr, sizeof(rerr)) != 0) {
         show_fatal_error("MyAppNet", rerr);
     }
     manager_free(manager);

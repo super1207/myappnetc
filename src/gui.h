@@ -5,7 +5,7 @@
 #include "manager.h"
 
 /* Returns 0 on clean window-loop exit; -1 with err otherwise. */
-int run_desktop(Manager *mgr, char *err, size_t errlen);
+int run_desktop(Manager *mgr, bool tray_start, char *err, size_t errlen);
 void show_fatal_error(const char *title, const char *message);
 void show_notice(const char *title, const char *message);
 

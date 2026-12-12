@@ -10,6 +10,7 @@ typedef struct {
     StrList domains;
     int windivert_priority;
     long long relay_port; /* 0 = auto */
+    bool auto_start_proxy;
     bool dark_theme;
     bool allow_unknown_direct;
     bool legacy_filters_cleared;

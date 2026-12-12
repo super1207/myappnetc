@@ -1,4 +1,5 @@
 #include "gui.h"
+#include "startup.h"
 #include "config.h"
 #include "walklayout.h"
 #include <string.h>
@@ -62,6 +63,9 @@ extern HINSTANCE g_hInstance;
 #define ID_TRAY_TOGGLE 4002
 #define ID_TRAY_EXIT 4003
 #define ID_TRAY_THEME 4004
+#define IDC_STARTUP_COLUMN 4010
+#define ID_LOGON 4011
+#define ID_AUTO_PROXY 4012
 
 char *status_label_text(const char *status) {
     if (strcmp(status, "starting") == 0) return xstrdup("正在启动");
@@ -152,7 +156,7 @@ typedef struct {
     HWND hwnd;
     /* real controls */
     HWND status_static;
-    HWND status_tick_static;
+    bool status_error;
     HWND apps_edit;
     HWND socks_edit;
     HWND domains_edit;
@@ -160,6 +164,10 @@ typedef struct {
     HWND start_button;
     HWND choose_button;
     HWND save_button;
+    HWND startup_column;
+    HWND logon_check;
+    HWND proxy_check;
+    bool auto_start_proxy;
     HWND theme_button;
     HWND title_static;
     HWND subtitle_static;
@@ -529,11 +537,77 @@ static void paint_edit_dark_border(HWND hwnd) {
     ReleaseDC(hwnd, hdc);
 }
 
+/* EN_CHANGE also covers paste, cut and undo. WM_SETTEXT on a multiline
+ * edit does not send it, so handle programmatic updates separately. */
+static void update_edit_scrollbars(HWND h) {
+    static HWND updating;
+    if (updating == h || !(GetWindowLongPtrW(h, GWL_STYLE) & ES_MULTILINE)) return;
+    RECT client, area;
+    GetClientRect(h, &client);
+    if (client.right <= 0 || client.bottom <= 0) return;
+    HWND previous = updating;
+    updating = h;
+    bool logs = GetDlgCtrlID(h) == IDC_LOGS_EDIT;
+    HDC dc = GetDC(h);
+    HGDIOBJ old = SelectObject(dc, (HFONT)SendMessageW(h, WM_GETFONT, 0, 0));
+    TEXTMETRICW tm;
+    GetTextMetricsW(dc, &tm);
+    int widest = 0;
+    if (logs) {
+        int len = GetWindowTextLengthW(h);
+        WCHAR *text = xmalloc(((size_t)len + 1) * sizeof(WCHAR));
+        GetWindowTextW(h, text, len + 1);
+        for (WCHAR *line = text; *line;) {
+            int n = (int)wcscspn(line, L"\r\n");
+            if (n) {
+                int width = LOWORD(GetTabbedTextExtentW(dc, line, n, 0, NULL));
+                if (width > widest) widest = width;
+            }
+            line += n;
+            if (*line == L'\r') ++line;
+            if (*line == L'\n') ++line;
+        }
+        free(text);
+    }
+    SelectObject(dc, old);
+    ReleaseDC(h, dc);
+    /* Start with the full viewport so two bars cannot keep each other visible. */
+    LONG_PTR style = GetWindowLongPtrW(h, GWL_STYLE);
+    bool v = (style & WS_VSCROLL) != 0, x = (style & WS_HSCROLL) != 0;
+    SendMessageW(h, EM_GETRECT, 0, (LPARAM)&area);
+    int width = area.right - area.left + (v ? GetSystemMetrics(SM_CXVSCROLL) : 0);
+    int height = client.bottom - 2 * area.top + (x ? GetSystemMetrics(SM_CYHSCROLL) : 0);
+    int rows = (int)SendMessageW(h, EM_GETLINECOUNT, 0, 0);
+    /* Reflow wrapped fields at full width before deciding to keep a bar. */
+    if (!logs && v && rows * tm.tmHeight > height &&
+        (int)SendMessageW(h, EM_LINEINDEX, 1, 0) >= 0) {
+        int breaks = 1;
+        int len = GetWindowTextLengthW(h);
+        WCHAR *text = xmalloc(((size_t)len + 1) * sizeof(WCHAR));
+        GetWindowTextW(h, text, len + 1);
+        for (int i = 0; i < len; ++i) if (text[i] == L'\n') ++breaks;
+        free(text);
+        if (breaks * tm.tmHeight <= height) {
+            ShowScrollBar(h, SB_VERT, FALSE);
+            v = false;
+            rows = (int)SendMessageW(h, EM_GETLINECOUNT, 0, 0);
+        }
+    }
+    bool need_x = logs && widest > width;
+    bool need_v = rows * tm.tmHeight > height - (need_x ? GetSystemMetrics(SM_CYHSCROLL) : 0);
+    if (logs && need_v && widest > width - GetSystemMetrics(SM_CXVSCROLL)) need_x = true;
+    if (x != need_x) ShowScrollBar(h, SB_HORZ, need_x);
+    if (v != need_v) ShowScrollBar(h, SB_VERT, need_v);
+    updating = previous;
+}
+
 static WNDPROC old_edit_proc;
 
 static LRESULT CALLBACK edit_theme_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (!old_edit_proc) return DefWindowProcW(hwnd, msg, wp, lp);
     LRESULT result = CallWindowProcW(old_edit_proc, hwnd, msg, wp, lp);
+    if (msg == WM_SIZE || msg == WM_SETTEXT || msg == WM_SETFONT || msg == WM_THEMECHANGED)
+        update_edit_scrollbars(hwnd);
     if (msg == WM_NCPAINT) {
         HWND root = GetAncestor(hwnd, GA_ROOT);
         Gui *g = root ? (Gui *)GetWindowLongPtrW(root, GWLP_USERDATA) : NULL;
@@ -638,6 +712,7 @@ static void read_config_from_ui(Gui *g, UserConfig *out) {
     out->windivert_priority = g->windivert_priority;
     out->relay_port = g->relay_port;
     out->allow_unknown_direct = g->allow_unknown_direct;
+    out->auto_start_proxy = g->auto_start_proxy;
     out->dark_theme = g->dark;
     WCHAR *apps_w = get_text_wide(g->apps_edit);
     char *apps_u = wide_to_utf8(apps_w);
@@ -675,6 +750,91 @@ static void do_save(Gui *g) {
     }
     user_config_free(&cfg);
     show_info_box(g, "MyAppNet", "配置已保存。代理运行中时，请停止后重新启动以应用更改。");
+}
+
+/* Keep native checkbox input, keyboard and accessibility semantics. */
+static WNDPROC native_check_proc;
+static LRESULT CALLBACK startup_check_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    Gui *g = (Gui *)GetWindowLongPtrW(GetAncestor(h, GA_ROOT), GWLP_USERDATA);
+    if (g && (msg == WM_PAINT || msg == WM_PRINTCLIENT)) {
+        PAINTSTRUCT ps;
+        HDC dc = msg == WM_PAINT ? BeginPaint(h, &ps) : (HDC)wp;
+        int saved = SaveDC(dc);
+        RECT r;
+        GetClientRect(h, &r);
+        FillRect(dc, &r, theme_bg_brush(g));
+        bool checked = Button_GetCheck(h) == BST_CHECKED;
+        bool enabled = IsWindowEnabled(h) != FALSE;
+        int side = wl_int_from_96dpi(14, g->dpi);
+        int top = (r.bottom - side) / 2;
+        COLORREF muted = g->dark ? RGB(126,139,157) : RGB(135,144,156);
+        COLORREF accent = g->dark ? RGB(91,168,255) : RGB(26,111,201);
+        COLORREF edge = checked && enabled ? accent : muted;
+        HBRUSH fill = CreateSolidBrush(checked ? edge : g->dark ? RGB(51,57,69) : RGB(255,255,255));
+        HPEN pen = CreatePen(PS_SOLID, 1, edge);
+        SelectObject(dc, fill);
+        SelectObject(dc, pen);
+        RoundRect(dc, 0, top, side, top + side, 4, 4);
+        HPEN tick = NULL;
+        if (checked) {
+            tick = CreatePen(PS_SOLID, wl_int_from_96dpi(2, g->dpi), g->dark ? RGB(20,30,42) : RGB(255,255,255));
+            SelectObject(dc, tick);
+            MoveToEx(dc, side / 5, top + side / 2, NULL);
+            LineTo(dc, side * 2 / 5, top + side * 3 / 4);
+            LineTo(dc, side * 4 / 5, top + side / 4);
+        }
+        WCHAR label[64];
+        GetWindowTextW(h, label, ARRAYSIZE(label));
+        SelectObject(dc, g->font_normal);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, !enabled ? muted : g->dark ? RGB(232,234,239) : RGB(29,39,53));
+        r.left += side + wl_int_from_96dpi(6, g->dpi);
+        DrawTextW(dc, label, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        if (GetFocus() == h && !(SendMessageW(h, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) DrawFocusRect(dc, &r);
+        RestoreDC(dc, saved);
+        DeleteObject(pen);
+        DeleteObject(fill);
+        if (tick) DeleteObject(tick);
+        if (msg == WM_PAINT) EndPaint(h, &ps);
+        return 0;
+    }
+    LRESULT result = CallWindowProcW(native_check_proc, h, msg, wp, lp);
+    if (msg == BM_SETCHECK || msg == BM_SETSTATE || msg == WM_ENABLE || msg == WM_SETFOCUS || msg == WM_KILLFOCUS)
+        InvalidateRect(h, NULL, FALSE);
+    return result;
+}
+
+static HWND startup_check(HWND parent, int id, const WCHAR *label, HFONT font, bool checked) {
+    HWND h = CreateWindowExW(0, L"BUTTON", label, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                             0, 0, 0, 0, parent, (HMENU)(INT_PTR)id, g_hInstance, NULL);
+    disable_visual_style(h);
+    SendMessageW(h, WM_SETFONT, (WPARAM)font, FALSE);
+    if (h) native_check_proc = (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)startup_check_proc);
+    Button_SetCheck(h, checked ? BST_CHECKED : BST_UNCHECKED);
+    return h;
+}
+
+static void change_startup(Gui *g, int id) {
+    char err[2048];
+    if (id == ID_LOGON) {
+        bool desired = Button_GetCheck(g->logon_check) == BST_CHECKED;
+        HRESULT hr = startup_task(&desired, NULL);
+        if (FAILED(hr)) {
+            Button_SetCheck(g->logon_check, desired ? BST_UNCHECKED : BST_CHECKED);
+            snprintf(err, sizeof(err), "无法设置开机自启，请检查 Windows 任务计划程序（0x%08lX）。", (unsigned long)hr);
+            show_error_box(g, err);
+        }
+    } else {
+        UserConfig cfg;
+        read_config_from_ui(g, &cfg);
+        cfg.auto_start_proxy = Button_GetCheck(g->proxy_check) == BST_CHECKED;
+        if (manager_save(g->mgr, &cfg, err, sizeof(err)) == 0) g->auto_start_proxy = cfg.auto_start_proxy;
+        else {
+            Button_SetCheck(g->proxy_check, g->auto_start_proxy ? BST_CHECKED : BST_UNCHECKED);
+            show_error_box(g, err);
+        }
+        user_config_free(&cfg);
+    }
 }
 
 static void do_start_stop(Gui *g) {
@@ -753,39 +913,43 @@ static char *join_logs_utf8(const StrList *logs) {
  * status item absorbs leftover width (SS_RIGHT puts its text at the right
  * edge), so a second FAR item would be pushed away from the text. Place the
  * tick manually just left of the status text instead. */
-static void position_status_tick(Gui *g) {
-    if (!g->status_static || !g->status_tick_static || !g->font_status || !g->font_tick)
-        return;
-    RECT sr;
-    if (!GetWindowRect(g->status_static, &sr)) return;
-    HDC hdc = GetDC(NULL);
-    if (!hdc) return;
-    WCHAR buf[256];
-    int len = GetWindowTextW(g->status_static, buf, ARRAYSIZE(buf));
-    SIZE sz = {0, 0};
-    HGDIOBJ old = SelectObject(hdc, g->font_status);
-    if (len > 0) GetTextExtentPoint32W(hdc, buf, len, &sz);
-    SelectObject(hdc, g->font_tick);
-    WCHAR tickbuf[4];
-    int tlen = GetWindowTextW(g->status_tick_static, tickbuf, ARRAYSIZE(tickbuf));
-    SIZE tsz = {0, 0};
-    if (tlen > 0) GetTextExtentPoint32W(hdc, tickbuf, tlen, &tsz);
-    TEXTMETRICW tm;
-    int tick_h = tsz.cy;
-    if (GetTextMetricsW(hdc, &tm)) tick_h = tm.tmHeight;
-    SelectObject(hdc, old);
-    ReleaseDC(NULL, hdc);
-    int tick_w = tsz.cx + 8;
-    if (tick_w <= 4 || tick_h <= 0) return;
-    POINT pt;
-    pt.x = sr.right - sz.cx - 8 - tick_w;
-    pt.y = (sr.top + sr.bottom) / 2 - tick_h / 2;
-    HWND parent = GetParent(g->status_tick_static);
-    if (parent) ScreenToClient(parent, &pt);
-    /* HWND_TOP: the wide status rect overlaps the tick; keep the tick above
-     * it so WS_CLIPSIBLINGS does not clip the glyph away. */
-    SetWindowPos(g->status_tick_static, HWND_TOP, pt.x, pt.y, tick_w, tick_h,
-                 SWP_NOACTIVATE);
+static void draw_status_badge(Gui *g, HDC dc, RECT area, const WCHAR *label) {
+    int saved = SaveDC(dc);
+    FillRect(dc, &area, theme_bg_brush(g));
+    SelectObject(dc, g->font_status);
+    SIZE text = {0};
+    GetTextExtentPoint32W(dc, label, (int)wcslen(label), &text);
+    int pad = wl_int_from_96dpi(12, g->dpi);
+    int icon = wl_int_from_96dpi(28, g->dpi);
+    int width = text.cx + icon + 2 * pad;
+    RECT box = area;
+    if (box.right > width) box.left = box.right - width;
+    COLORREF ink = g->status_color;
+    if (g->dark) ink = RGB((GetRValue(ink)*2+255)/3, (GetGValue(ink)*2+255)/3, (GetBValue(ink)*2+255)/3);
+    COLORREF base = g->dark ? RGB(35,41,51) : RGB(255,255,255);
+    COLORREF tint = RGB((GetRValue(base)*9+GetRValue(ink))/10,
+                        (GetGValue(base)*9+GetGValue(ink))/10,
+                        (GetBValue(base)*9+GetBValue(ink))/10);
+    HBRUSH fill = CreateSolidBrush(tint);
+    HBRUSH border = CreateSolidBrush(ink);
+    FillRect(dc, &box, fill);
+    FrameRect(dc, &box, border);
+    int inset = wl_int_from_96dpi(3, g->dpi);
+    InflateRect(&box, -inset, -inset);
+    FrameRect(dc, &box, border);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, ink);
+    box.left += pad - inset;
+    RECT mark = box;
+    mark.right = mark.left + icon;
+    SelectObject(dc, g->font_tick);
+    DrawTextW(dc, g->status_error ? L"✗" : L"✓", -1, &mark, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    box.left += icon;
+    SelectObject(dc, g->font_status);
+    DrawTextW(dc, label, -1, &box, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    RestoreDC(dc, saved);
+    DeleteObject(fill);
+    DeleteObject(border);
 }
 
 static void refresh_state_ui(Gui *g, const ManagerState *state) {
@@ -802,6 +966,7 @@ static void refresh_state_ui(Gui *g, const ManagerState *state) {
     default: break;
     }
     g->status_color = color;
+    g->status_error = state->status == MGR_ERROR;
     if (state->status == MGR_ERROR && state->last_error && *state->last_error) {
         char *loc = localize_desktop_error(state->last_error);
         const char *prefix = "发生错误：";
@@ -814,9 +979,6 @@ static void refresh_state_ui(Gui *g, const ManagerState *state) {
     }
     set_text_utf8(g->status_static, full);
     free(full);
-    set_text_utf8(g->status_tick_static, state->status == MGR_ERROR ? "✗" : "✓");
-    InvalidateRect(g->status_tick_static, NULL, TRUE);
-    position_status_tick(g);
     bool active = state->status == MGR_RUNNING || state->status == MGR_STARTING || state->status == MGR_STOPPING;
     set_text_utf8(g->start_button, active ? "停止代理" : "启动代理");
     if (g->theme_button) set_text_utf8(g->theme_button, g->dark ? "浅色模式" : "深色模式");
@@ -887,7 +1049,7 @@ static WLSize layout_min_client(Gui *g) {
 
 static WLItem *build_layout_tree(Gui *g) {
     int dpi = g->dpi;
-    WLMargins m18 = {18, 14, 18, 12};   /* MainWindow VBox margins */
+    WLMargins m18 = {18, 8, 18, 12};   /* MainWindow VBox margins */
     /* declarative HBox/VBox default to Margins{9,9,9,9} unless zeroed */
     WLMargins m9 = {9, 9, 9, 9};
     WLMargins m12 = {12, 8, 12, 10};
@@ -897,7 +1059,8 @@ static WLItem *build_layout_tree(Gui *g) {
     wl_bind(root, g->root_composite);
 
     /* header: HBox spacing 10 */
-    WLItem *header = wl_box(0, m9, 10);
+    WLMargins header_margins = {9, 0, 9, 0};
+    WLItem *header = wl_box(0, header_margins, 10);
     wl_bind(header, g->header_composite);
     WLItem *iv = wl_imageview(g->app_icon, dpi);
     iv->min_size = wlsize(wl_int_from_96dpi(42, dpi), wl_int_from_96dpi(42, dpi));
@@ -905,7 +1068,7 @@ static WLItem *build_layout_tree(Gui *g) {
     wl_bind(iv, g->icon_static);
     wl_item_add(header, iv);
     /* title composite: VBox spacing 1 */
-    WLItem *titlebox = wl_box(1, m9, 1);
+    WLItem *titlebox = wl_box(1, header_margins, 1);
     wl_bind(titlebox, g->title_composite);
     WLItem *title = wl_static(L"MyAppNet", g->font_title, ALIGN_H_NEAR_V_CENTER, dpi);
     wl_bind(title, g->title_static);
@@ -918,6 +1081,8 @@ static WLItem *build_layout_tree(Gui *g) {
     wl_item_add(titlebox, credit);
     wl_item_add(header, titlebox);
     WLItem *status = wl_static(L"已停止", g->font_status, ALIGN_H_FAR_V_CENTER, dpi);
+    status->ideal_size = wlsize(wl_int_from_96dpi(126, dpi), wl_int_from_96dpi(40, dpi));
+    status->min_size = status->min_size_calc = status->ideal_size;
     wl_bind(status, g->status_static);
     wl_item_add(header, status);
     wl_item_add(root, header);
@@ -980,11 +1145,28 @@ static WLItem *build_layout_tree(Gui *g) {
     }
     wl_item_add(root, dom_gb);
 
-    /* buttons row: HBox spacing 8. The leading Composite{StretchFactor:1}
-     * has no Layout, so Walk gives it no layout item; the buttons share the
-     * whole row width. */
-    WLItem *buttons = wl_box(0, m9, 8);
+    WLMargins action_margins = {9, 3, 9, 3};
+    WLItem *buttons = wl_box(0, action_margins, 8);
     wl_bind(buttons, g->buttons_row);
+    WLMargins zero = {0};
+    WLItem *column = wl_box(1, zero, 2);
+    wl_bind(column, g->startup_column);
+    HWND checks[] = {g->logon_check, g->proxy_check};
+    int column_width = 0;
+    for (int i = 0; i < 2; ++i) {
+        const WCHAR *label = i ? L"自动启动代理" : L"开机自启";
+        WLItem *check = wl_static(label, g->font_normal, ALIGN_H_NEAR_V_CENTER, dpi);
+        /* Reserve space for the drawn checkbox, gap and a small text inset. */
+        check->ideal_size.width += wl_int_from_96dpi(24, dpi);
+        int height = wl_int_from_96dpi(20, dpi);
+        if (check->ideal_size.height < height) check->ideal_size.height = height;
+        check->min_size = check->min_size_calc = check->ideal_size;
+        if (column_width < check->ideal_size.width) column_width = check->ideal_size.width;
+        wl_bind(check, checks[i]);
+        wl_item_add(column, check);
+    }
+    column->min_size.width = column->max_size.width = column_width;
+    wl_item_add(buttons, column);
     WLItem *save = wl_button(L"保存配置", g->font_bold, dpi);
     save->min_size = wlsize(wl_int_from_96dpi(108, dpi), wl_int_from_96dpi(32, dpi));
     wl_button_measure(save, g->save_button);
@@ -1041,7 +1223,6 @@ static void do_layout(Gui *g) {
     wl_apply(g->layout_root);
     wl_ctx_free(&ctx);
     if (hdc) ReleaseDC(g->hwnd, hdc);
-    position_status_tick(g);
 }
 
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1147,7 +1328,9 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         buf[0] = 0;
         GetWindowTextW(ctrl, buf, ARRAYSIZE(buf));
         SetBkMode(hdc, TRANSPARENT);
-        if (dis->CtlType == ODT_STATIC && dis->CtlID == 1) {
+        if (ctrl == g->status_static) {
+            draw_status_badge(g, hdc, rc, buf);
+        } else if (dis->CtlType == ODT_STATIC && dis->CtlID == 1) {
             HBRUSH bg = theme_bg_brush(g);
             SIZE ts = {0, 0};
             if (buf[0]) GetTextExtentPoint32W(hdc, buf, (int)wcslen(buf), &ts);
@@ -1211,7 +1394,11 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND: {
         if (!g) break;
         int id = LOWORD(wp);
-        if (id == IDC_SAVE_BUTTON) do_save(g);
+        if (HIWORD(wp) == EN_CHANGE && lp) update_edit_scrollbars((HWND)lp);
+        else if (id == ID_LOGON || id == ID_AUTO_PROXY) {
+            if (HIWORD(wp) == BN_CLICKED) change_startup(g, id);
+        }
+        else if (id == IDC_SAVE_BUTTON) do_save(g);
         else if (id == IDC_START_BUTTON) do_start_stop(g);
         else if (id == IDC_CHOOSE_EXE) do_choose_exe(g);
         else if (id == IDC_THEME_BUTTON) do_toggle_theme(g);
@@ -1304,8 +1491,7 @@ static bool create_controls(Gui *g, const ManagerState *initial, char *err, size
     g->title_static = make_static(g->title_composite, IDC_TITLE_STATIC, L"MyAppNet", g->font_title, 0);
     g->subtitle_static = make_static(g->title_composite, IDC_SUBTITLE_STATIC, L"按应用与域名转发 TCP 流量", g->font_normal, 0);
     g->credit_static = make_static(g->title_composite, IDC_CREDIT_STATIC, L"by super1207 · " APP_VERSION, g->font_link, 0);
-    g->status_static = make_static(g->header_composite, IDC_STATUS_STATIC, L"已停止", g->font_status, SS_RIGHT);
-    g->status_tick_static = make_static(g->header_composite, IDC_STATUS_TICK_STATIC, L"✓", g->font_tick, SS_CENTER | SS_CENTERIMAGE);
+    g->status_static = make_static(g->header_composite, IDC_STATUS_STATIC, L"已停止", g->font_status, SS_OWNERDRAW);
     g->separator = make_container(g->root_composite, IDC_SEPARATOR);
 
     g->apps_groupbox = make_groupbox(g->root_composite, IDC_APPS_GROUPBOX, L"应用程序", g->font_bold, &g->apps_groupbox_btn);
@@ -1316,7 +1502,7 @@ static bool create_controls(Gui *g, const ManagerState *initial, char *err, size
         L"每行一个程序：填写 exe 文件名或完整路径，按名称精确匹配。", g->font_bold, 0);
     g->apps_row = make_container(g->apps_composite, IDC_APPS_ROW);
     g->apps_edit = make_edit(g->apps_row, IDC_APPS_EDIT, g->font_bold,
-                             ES_MULTILINE | ES_WANTRETURN | WS_VSCROLL, WS_EX_CLIENTEDGE);
+                             ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL, WS_EX_CLIENTEDGE);
     g->choose_button = make_button(g->apps_row, IDC_CHOOSE_EXE, L"选择 exe…", g->font_bold);
     set_edit_from_list(g->apps_edit, &initial->config.apps);
 
@@ -1331,18 +1517,24 @@ static bool create_controls(Gui *g, const ManagerState *initial, char *err, size
     g->domains_hint_static = make_static(g->domains_composite, IDC_DOMAINS_HINT_STATIC,
         L"每行一个域名，例如 api.example.com；*.example.com 仅匹配子域名。留空则全部转发。", g->font_bold, 0);
     g->domains_edit = make_edit(g->domains_composite, IDC_DOMAINS_EDIT, g->font_bold,
-                                ES_MULTILINE | ES_WANTRETURN | WS_VSCROLL, WS_EX_CLIENTEDGE);
+                                ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL, WS_EX_CLIENTEDGE);
     set_edit_from_list(g->domains_edit, &initial->config.domains);
 
     g->buttons_row = make_container(g->root_composite, IDC_BUTTONS_ROW);
     g->save_button = make_button(g->buttons_row, IDC_SAVE_BUTTON, L"保存配置", g->font_bold);
     g->start_button = make_button(g->buttons_row, IDC_START_BUTTON, L"启动代理", g->font_bold);
+    g->startup_column = make_container(g->buttons_row, IDC_STARTUP_COLUMN);
+    bool logon = false;
+    HRESULT hr = startup_task(NULL, &logon);
+    g->logon_check = startup_check(g->startup_column, ID_LOGON, L"开机自启", g->font_normal, logon);
+    g->proxy_check = startup_check(g->startup_column, ID_AUTO_PROXY, L"自动启动代理", g->font_normal, g->auto_start_proxy);
+    if (FAILED(hr)) EnableWindow(g->logon_check, FALSE);
     g->theme_button = make_button(g->buttons_row, IDC_THEME_BUTTON, L"深色模式", g->font_bold);
 
     g->logs_groupbox = make_groupbox(g->root_composite, IDC_LOGS_GROUPBOX, L"运行日志", g->font_bold, &g->logs_groupbox_btn);
     g->logs_composite = make_container(g->logs_groupbox, IDC_LOGS_COMPOSITE);
     g->logs_edit = make_edit(g->logs_composite, IDC_LOGS_EDIT, g->font_bold,
-                             ES_MULTILINE | ES_READONLY | ES_WANTRETURN | WS_VSCROLL | WS_HSCROLL,
+                             ES_MULTILINE | ES_READONLY | ES_WANTRETURN | ES_AUTOVSCROLL | ES_AUTOHSCROLL,
                              WS_EX_CLIENTEDGE);
 
     g->config_static = make_static(g->root_composite, IDC_CONFIG_STATIC, L"", g->font_small, 0);
@@ -1372,7 +1564,8 @@ static bool create_controls(Gui *g, const ManagerState *initial, char *err, size
  * (reversed) Z order. */
 static void gui_cycle_focus(Gui *g, bool backward) {
     HWND order[] = {g->apps_edit, g->choose_button, g->socks_edit,
-                    g->domains_edit, g->save_button, g->start_button, g->logs_edit};
+                    g->domains_edit, g->logon_check, g->proxy_check, g->save_button,
+                    g->start_button, g->theme_button, g->logs_edit};
     int n = (int)ARRAYSIZE(order);
     HWND focus = GetFocus();
     int idx = -1;
@@ -1383,7 +1576,7 @@ static void gui_cycle_focus(Gui *g, bool backward) {
         SetFocus(order[backward ? n - 1 : 0]);
         return;
     }
-    idx = (idx + (backward ? n - 1 : 1)) % n;
+    do { idx = (idx + (backward ? n - 1 : 1)) % n; } while (!IsWindowEnabled(order[idx]));
     SetFocus(order[idx]);
 }
 
@@ -1453,7 +1646,7 @@ static HICON make_walk_icon(HICON src, int cx, int cy) {
     return icon;
 }
 
-int run_desktop(Manager *mgr, char *err, size_t errlen) {
+int run_desktop(Manager *mgr, bool tray_start, char *err, size_t errlen) {
     Gui g;
     memset(&g, 0, sizeof(g));
     g.mgr = mgr;
@@ -1538,6 +1731,7 @@ int run_desktop(Manager *mgr, char *err, size_t errlen) {
     g.windivert_priority = initial.config.windivert_priority;
     g.relay_port = initial.config.relay_port;
     g.allow_unknown_direct = initial.config.allow_unknown_direct;
+    g.auto_start_proxy = initial.config.auto_start_proxy;
     g.dark = initial.config.dark_theme;
     theme_apply_system_mode(g.dark);
     DWORD win_style = WS_OVERLAPPEDWINDOW | WS_CLIPSIBLINGS;
@@ -1614,13 +1808,16 @@ int run_desktop(Manager *mgr, char *err, size_t errlen) {
     }
     refresh_state_ui(&g, &initial);
     manager_state_free(&initial);
-    ShowWindow(hwnd, SW_SHOW);
-    UpdateWindow(hwnd);
+    if (!tray_start) {
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+    }
     do_layout(&g);
     /* Walk leaves initial focus to the first tab stop, which is the apps
      * edit (the Z-order default would pick the last created button). */
-    SetFocus(g.apps_edit);
+    if (!tray_start) SetFocus(g.apps_edit);
     SetTimer(hwnd, 1, 400, NULL);
+    if (g.auto_start_proxy) do_start_stop(&g);
     poll_tick(&g);
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {

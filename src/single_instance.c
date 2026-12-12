@@ -2,6 +2,9 @@
 #include "single_instance.h"
 
 static HANDLE g_instance_mutex = NULL;
+static uint64_t path_hash;
+
+uint64_t instance_path_hash(void) { return path_hash; }
 
 bool acquire_single_instance(void) {
     WCHAR *path = xmalloc(32768 * sizeof(*path));
@@ -20,6 +23,7 @@ bool acquire_single_instance(void) {
         hash *= 1099511628211ULL;
     }
     free(path);
+    path_hash = hash;
     WCHAR name[64];
     _snwprintf_s(name, ARRAYSIZE(name), _TRUNCATE, L"Local\\MyAppNet.SingleInstance.%016llX", hash);
     HANDLE h = CreateMutexW(NULL, FALSE, name);
