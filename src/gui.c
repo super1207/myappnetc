@@ -17,7 +17,7 @@
 extern HINSTANCE g_hInstance;
 
 #define IDI_APPICON_RES 1
-#define APP_VERSION L"v1.0.0"
+#define APP_VERSION L"v1.1.0"
 
 /* Control ids (parent chain mirrors Walk: main window -> clientComposite ->
  * group/composite containers -> real Win32 controls). */
@@ -1050,8 +1050,6 @@ static WLSize layout_min_client(Gui *g) {
 static WLItem *build_layout_tree(Gui *g) {
     int dpi = g->dpi;
     WLMargins m18 = {18, 8, 18, 12};   /* MainWindow VBox margins */
-    /* declarative HBox/VBox default to Margins{9,9,9,9} unless zeroed */
-    WLMargins m9 = {9, 9, 9, 9};
     WLMargins m12 = {12, 8, 12, 10};
     WLMargins m10 = {10, 6, 10, 10};
 
@@ -1097,22 +1095,25 @@ static WLItem *build_layout_tree(Gui *g) {
     wl_bind(apps_gb->children_box, g->apps_composite);
     apps_gb->extra_hwnd = g->apps_groupbox_btn;
     {
+        WLMargins toolbar = {0};
+        WLItem *row = wl_box(0, toolbar, 8);
+        wl_bind(row, g->apps_row);
         WLItem *apps_hint = wl_static(L"每行一个程序：填写 exe 文件名或完整路径，按名称精确匹配。",
                                       g->font_bold, ALIGN_H_NEAR_V_CENTER, dpi);
+        apps_hint->flags |= LF_GROWABLE_HORZ;
         wl_bind(apps_hint, g->apps_hint_static);
-        wl_item_add(apps_gb->children_box, apps_hint);
-        WLItem *row = wl_box(0, m9, 8);
-        wl_bind(row, g->apps_row);
-        WLItem *apps_edit = wl_textedit(g->apps_edit, g->font_bold, dpi, L"");
-        apps_edit->min_size = wlsize(0, wl_int_from_96dpi(70, dpi));
-        wl_bind(apps_edit, g->apps_edit);
-        wl_item_add(row, apps_edit);
-        WLItem *choose = wl_button(L"选择 exe…", g->font_bold, dpi);
+        wl_item_add(row, apps_hint);
+        WLItem *choose = wl_button(L"选择程序…", g->font_bold, dpi);
         choose->min_size = wlsize(wl_int_from_96dpi(95, dpi), wl_int_from_96dpi(30, dpi));
         wl_button_measure(choose, g->choose_button);
+        choose->max_size.width = wl_int_from_96dpi(104, dpi);
         wl_bind(choose, g->choose_button);
         wl_item_add(row, choose);
         wl_item_add(apps_gb->children_box, row);
+        WLItem *apps_edit = wl_textedit(g->apps_edit, g->font_bold, dpi, L"");
+        apps_edit->min_size = wlsize(0, wl_int_from_96dpi(70, dpi));
+        wl_bind(apps_edit, g->apps_edit);
+        wl_item_add(apps_gb->children_box, apps_edit);
     }
     wl_item_add(root, apps_gb);
 
@@ -1498,12 +1499,12 @@ static bool create_controls(Gui *g, const ManagerState *initial, char *err, size
     g->apps_composite = make_container(g->apps_groupbox, IDC_APPS_COMPOSITE);
     /* Walk's GroupBox font is inherited by all descendants that don't
      * declare their own font, so its labels/edits/buttons are bold. */
-    g->apps_hint_static = make_static(g->apps_composite, IDC_APPS_HINT_STATIC,
-        L"每行一个程序：填写 exe 文件名或完整路径，按名称精确匹配。", g->font_bold, 0);
     g->apps_row = make_container(g->apps_composite, IDC_APPS_ROW);
-    g->apps_edit = make_edit(g->apps_row, IDC_APPS_EDIT, g->font_bold,
+    g->apps_hint_static = make_static(g->apps_row, IDC_APPS_HINT_STATIC,
+        L"每行一个程序：填写 exe 文件名或完整路径，按名称精确匹配。", g->font_bold, 0);
+    g->apps_edit = make_edit(g->apps_composite, IDC_APPS_EDIT, g->font_bold,
                              ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL, WS_EX_CLIENTEDGE);
-    g->choose_button = make_button(g->apps_row, IDC_CHOOSE_EXE, L"选择 exe…", g->font_bold);
+    g->choose_button = make_button(g->apps_row, IDC_CHOOSE_EXE, L"选择程序…", g->font_bold);
     set_edit_from_list(g->apps_edit, &initial->config.apps);
 
     g->proxy_groupbox = make_groupbox(g->root_composite, IDC_PROXY_GROUPBOX, L"代理服务器", g->font_bold, &g->proxy_groupbox_btn);
