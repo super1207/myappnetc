@@ -98,6 +98,7 @@ int forwarder_handle(void *ctx, HANDLE cancel, SOCKET conn, const AddrPort *targ
         f->logger(f->logger_ctx, line);
         free(line);
     }
+    stream->proxied = matched;
     stream->upstream = matched ?
         divert_dial_socks_host(cancel, f->socks5, host, target, f->timeout_ms, err, errlen) :
         dial_addrport(target, cancel, now_ms() + f->timeout_ms, err, errlen);

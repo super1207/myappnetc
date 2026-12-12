@@ -135,13 +135,21 @@ static DWORD WINAPI setup_thread(LPVOID arg) {
 
 /* One outstanding buffer per direction supplies backpressure. Release it
  * when drained, so idle sockets do not retain their peak memory usage. */
-static int pump(Pipe *p, WSAPOLLFD *src, WSAPOLLFD *dst) {
+static volatile LONG64 traffic_bytes[2];
+
+void divert_traffic_totals(uint64_t bytes[2]) {
+    for (int i = 0; i < 2; ++i)
+        bytes[i] = (uint64_t)InterlockedCompareExchange64(&traffic_bytes[i], 0, 0);
+}
+
+static int pump(Pipe *p, WSAPOLLFD *src, WSAPOLLFD *dst, volatile LONG64 *counter) {
     if (p->done) return 0;
     if (p->size) {
         if (!(dst->revents & (POLLWRNORM | POLLHUP))) return 0;
         int n = send(dst->fd, p->data + p->offset, p->size, 0);
         if (n == SOCKET_ERROR) return WSAGetLastError();
         if (!n) return WSAECONNRESET;
+        if (counter) InterlockedAdd64(counter, n);
         p->offset += n;
         p->size -= n;
         if (!p->size) {
@@ -206,7 +214,8 @@ static DWORD WINAPI relay_thread(LPVOID arg) {
             int code = poll_error;
             if (events & (POLLERR | POLLNVAL)) code = WSAECONNRESET;
             for (int j = 0; !code && j < 2; j++) {
-                code = pump(&r->pipes[j], &pair[j], &pair[1-j]);
+                code = pump(&r->pipes[j], &pair[j], &pair[1-j],
+                            r->stream.proxied ? &traffic_bytes[j] : NULL);
                 if (code == WSAEWOULDBLOCK) code = 0;
             }
             if (!code && !(r->pipes[0].done && r->pipes[1].done)) continue;

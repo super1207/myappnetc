@@ -10,3 +10,14 @@ IDI_APPICON_RES ICON "assets\\myappnet.ico"
 
 IDR_WINDIVERT_DLL_ID RCDATA "binaries\\WinDivert.dll"
 IDR_WINDIVERT_SYS_ID RCDATA "binaries\\WinDivert64.sys"
+
+#pragma code_page(65001)
+301 DIALOGEX 0, 0, 230, 92
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "MyAppNet"
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+    LTEXT "配置已保存。", 302, 12, 10, 206, 15
+    LTEXT "代理运行中时，请停止后重新启动以应用更改。", -1, 12, 29, 206, 26
+    CONTROL "确定", IDOK, "Button", BS_OWNERDRAW | WS_TABSTOP, 156, 61, 62, 21
+END

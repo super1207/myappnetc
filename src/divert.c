@@ -138,6 +138,7 @@ static int socks_handler(void *ctx, HANDLE cancel, SOCKET conn, const AddrPort *
                          DivertStream *stream, char *err, size_t errlen) {
     (void)conn;
     SocksCtx *s = ctx;
+    stream->proxied = true;
     stream->upstream = divert_dial_socks(cancel, s->socks5, target, s->timeout_ms, err, errlen);
     return stream->upstream == INVALID_SOCKET ? -1 : 0;
 }

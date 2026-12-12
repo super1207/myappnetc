@@ -1,9 +1,14 @@
 #include "gui.h"
+#include "divert.h"
+#define IDC_TRAFFIC 4020
+#define RATE_POINTS 31
+
 #include "startup.h"
 #include "config.h"
 #include "walklayout.h"
 #include <string.h>
 #include <stdio.h>
+#include <math.h>
 #include <shellapi.h>
 #include <commdlg.h>
 #include <windowsx.h>
@@ -17,7 +22,7 @@
 extern HINSTANCE g_hInstance;
 
 #define IDI_APPICON_RES 1
-#define APP_VERSION L"v1.1.0"
+#define APP_VERSION L"v1.2.0"
 
 /* Control ids (parent chain mirrors Walk: main window -> clientComposite ->
  * group/composite containers -> real Win32 controls). */
@@ -163,6 +168,12 @@ typedef struct {
     HWND logs_edit;
     HWND start_button;
     HWND choose_button;
+    struct ButtonSlide {
+        ULONGLONG start;
+        int origin, target, left, right;
+        int home, return_from;
+    } slides[4];
+    ULONGLONG return_start[2];
     HWND save_button;
     HWND startup_column;
     HWND logon_check;
@@ -174,6 +185,17 @@ typedef struct {
     HWND credit_static;
     HWND config_static;
     HWND icon_static;
+    HWND traffic;
+    uint64_t last_bytes[2];
+    ULONGLONG rate_time;
+    double rates[2][RATE_POINTS];
+    ULONGLONG spin_start;
+    ULONGLONG spin_pass;
+    double spin_axis;
+    unsigned spin_seed;
+    DWORD *logo_pixels;
+    DWORD *logo_frame;
+    int logo_size;
     HWND apps_hint_static;
     HWND domains_hint_static;
     HWND separator;
@@ -323,8 +345,8 @@ static void theme_apply_system_mode(bool dark) {
     FreeLibrary(ux);
 }
 
-static void theme_apply_titlebar(Gui *g) {
-    if (!g || !g->hwnd) return;
+static void theme_window_titlebar(Gui *g, HWND window) {
+    if (!g || !window) return;
     HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
     if (!dwm) return;
     typedef HRESULT (WINAPI *DwmSetWindowAttributeFn)(HWND, DWORD, LPCVOID, DWORD);
@@ -332,9 +354,13 @@ static void theme_apply_titlebar(Gui *g) {
         (DwmSetWindowAttributeFn)GetProcAddress(dwm, "DwmSetWindowAttribute");
     if (fn) {
         BOOL v = g->dark ? TRUE : FALSE;
-        fn(g->hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &v, sizeof(v));
+        fn(window, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &v, sizeof(v));
     }
     FreeLibrary(dwm);
+}
+
+static void theme_apply_titlebar(Gui *g) {
+    theme_window_titlebar(g, g->hwnd);
 }
 
 static WCHAR *get_text_wide(HWND h) {
@@ -659,12 +685,159 @@ static HWND make_groupbox(HWND parent, int id, const WCHAR *title, HFONT font, H
 /* Walk's ImageView is a custom widget that paints the icon itself. A plain
  * SS_ICON/SS_OWNERDRAW static would either draw it unscaled or send
  * WM_DRAWITEM to its parent container (never to the main window). */
+/* Cache the original icon as a premultiplied BGRA texture. */
+#define LOGO_TEX 128
+static void load_logo_texture(Gui *g, HDC dc) {
+    BITMAPINFO info = {0};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = LOGO_TEX;
+    info.bmiHeader.biHeight = -LOGO_TEX;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    void *bits = NULL;
+    HBITMAP bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, NULL, 0);
+    HDC mem = CreateCompatibleDC(dc);
+    if (bmp && mem) {
+        HGDIOBJ old = SelectObject(mem, bmp);
+        size_t bytes = LOGO_TEX * LOGO_TEX * sizeof(DWORD);
+        memset(bits, 0, bytes);
+        if (DrawIconEx(mem, 0, 0, g->app_icon_large, LOGO_TEX, LOGO_TEX, 0, NULL, DI_NORMAL)) {
+            GdiFlush();
+            if (((DWORD *)bits)[LOGO_TEX * LOGO_TEX / 2 + LOGO_TEX / 2] >> 24) {
+                g->logo_pixels = xmalloc(bytes);
+                memcpy(g->logo_pixels, bits, bytes);
+            }
+        }
+        SelectObject(mem, old);
+    }
+    if (mem) DeleteDC(mem);
+    if (bmp) DeleteObject(bmp);
+}
+
+static void draw_spinning_logo(Gui *g, HDC dc, int x, int y, int size) {
+    if (size <= 0) return;
+    if (!g->logo_pixels) load_logo_texture(g, dc);
+    if (!g->logo_pixels || !g->spin_start) {
+        DrawIconEx(dc, x, y, g->app_icon_large, size, size, 0, NULL, DI_NORMAL);
+        return;
+    }
+    if (size != g->logo_size) {
+        free(g->logo_frame);
+        g->logo_frame = xmalloc((size_t)size * size * sizeof(DWORD));
+        g->logo_size = size;
+    }
+    LOGBRUSH brush = {0};
+    GetObjectW(theme_bg_brush(g), sizeof(brush), &brush);
+    DWORD bg = RGB(GetBValue(brush.lbColor), GetGValue(brush.lbColor), GetRValue(brush.lbColor));
+    /* Both faces display the upright logo. At each face-on crossing the
+     * projection is independent of the axis, so a new direction is seamless. */
+    ULONGLONG elapsed = GetTickCount64() - g->spin_start;
+    ULONGLONG pass = elapsed / 3200 + 1;
+    if (pass != g->spin_pass) {
+        if (!g->spin_seed) g->spin_seed = (unsigned)g->spin_start ^ GetCurrentProcessId();
+        g->spin_seed = g->spin_seed * 1664525u + 1013904223u;
+        double random = (double)(g->spin_seed >> 8) / 16777216.0;
+        /* Keep consecutive axes at least 25 degrees apart, modulo 180. */
+        double degrees = g->spin_pass ? 25.0 + 130.0 * random + (g->spin_seed & 1u) * 180.0
+                                      : 360.0 * random;
+        g->spin_axis = fmod(g->spin_axis + degrees, 360.0);
+        g->spin_pass = pass;
+    }
+    const double pi = 3.141592653589793;
+    double axis = g->spin_axis * pi / 180.0;
+    double dx = cos(axis), dy = sin(axis);
+    int phase = (int)(elapsed % 3200);
+    double angle = (phase > 1600 ? phase - 3200 : phase) * pi / 3200.0;
+    double c = cos(angle), sn = sin(angle);
+    double half = 0.065;
+    /* Fit the diagonal silhouette inside the original icon rectangle. */
+    double scale = 1.0 + 0.36 * sn * sn * fabs(dx * dy);
+    int shade = (int)(255 * (0.78 + 0.22 * c));
+    for (int row = 0; row < size; ++row) {
+        for (int col = 0; col < size; ++col) {
+            DWORD sum = 0;
+            for (int sample = 0; sample < 4; ++sample) {
+                double px = ((2 * col + (sample & 1) + 0.5) / size - 1.0) * scale;
+                double py = ((2 * row + (sample >> 1) + 0.5) / size - 1.0) * scale;
+                double across = px * dx + py * dy;
+                double along = py * dx - px * dy;
+                double a = c - across * sn / 7.0, b = sn + across * c / 7.0;
+                DWORD tex = 0;
+                int light = shade;
+                /* Inverse-project the front face, then sample the thin rim
+                 * only near the silhouette. Rotate back before texture lookup. */
+                if (fabs(across) <= 1.45 * fabs(a) + half * fabs(b)) {
+                    for (int layer = 0; layer <= 6; ++layer) {
+                        double z = half * (1.0 - layer / 3.0);
+                        double u = fabs(a) > 0.00001 ? (across - b * z) / a : 2.0;
+                        if (layer && fabs(a) < 0.08) {
+                            u = (sn > 0 ? -1.0 : 1.0) * (1.25 - 0.25 * layer);
+                            z = (across - a * u) / b;
+                            if (fabs(z) > half) continue;
+                        }
+                        double v = along * (1.0 + (u * sn - z * c) / 7.0);
+                        double tx = u * dx - v * dy, ty = u * dy + v * dx;
+                        if (fabs(tx) > 1.0 || fabs(ty) > 1.0) continue;
+                        int ix = (int)((tx + 1) * 0.5 * (LOGO_TEX - 1) + 0.5);
+                        int iy = (int)((ty + 1) * 0.5 * (LOGO_TEX - 1) + 0.5);
+                        tex = g->logo_pixels[iy * LOGO_TEX + ix];
+                        if (!(tex >> 24)) continue;
+                        if (layer) {
+                            tex = g->logo_pixels[iy * LOGO_TEX + LOGO_TEX / 4];
+                            light = (int)(shade * (0.92 + z));
+                        }
+                        break;
+                    }
+                }
+                int inv = 255 - (int)(tex >> 24);
+                DWORD color = RGB((GetRValue(tex)*light + GetRValue(bg)*inv)/255,
+                                  (GetGValue(tex)*light + GetGValue(bg)*inv)/255,
+                                  (GetBValue(tex)*light + GetBValue(bg)*inv)/255);
+                sum += (color & 0x00fcfcfc) >> 2;
+            }
+            g->logo_frame[row * size + col] = sum;
+        }
+    }
+    BITMAPINFO frame = {0};
+    frame.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    frame.bmiHeader.biWidth = size;
+    frame.bmiHeader.biHeight = -size;
+    frame.bmiHeader.biPlanes = 1;
+    frame.bmiHeader.biBitCount = 32;
+    SetDIBitsToDevice(dc, x, y, size, size, 0, 0, 0, size, g->logo_frame, &frame, DIB_RGB_COLORS);
+}
+
+static void set_logo_animation(Gui *g, bool visible) {
+    if (!g->icon_static) return;
+    BOOL animate = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
+    if (visible && animate) {
+        if (!g->spin_start) g->spin_start = GetTickCount64();
+        SetTimer(g->icon_static, 1, 33, NULL);
+    } else {
+        KillTimer(g->icon_static, 1);
+        g->spin_start = 0;
+    }
+    InvalidateRect(g->icon_static, NULL, FALSE);
+}
+
 static LRESULT CALLBACK icon_view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     Gui *g = (Gui *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     switch (msg) {
     case WM_CREATE:
         SetWindowLongPtrW(hwnd, GWLP_USERDATA,
                           (LONG_PTR)((CREATESTRUCTW *)lp)->lpCreateParams);
+        return 0;
+    case WM_TIMER:
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    case WM_DESTROY:
+        KillTimer(hwnd, 1);
+        if (g) {
+            free(g->logo_frame);
+            free(g->logo_pixels);
+            g->icon_static = NULL;
+        }
         return 0;
     case WM_ERASEBKGND:
         return 1;
@@ -679,8 +852,7 @@ static LRESULT CALLBACK icon_view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             int h = rc.bottom - rc.top;
             /* ImageViewModeShrink: preserve aspect ratio, center. */
             int s = w < h ? w : h;
-            DrawIconEx(hdc, (w - s) / 2, (h - s) / 2, g->app_icon_large,
-                       s, s, 0, NULL, DI_NORMAL);
+            draw_spinning_logo(g, hdc, (w - s) / 2, (h - s) / 2, s);
         }
         EndPaint(hwnd, &ps);
         return 0;
@@ -739,6 +911,37 @@ static void read_config_from_ui(Gui *g, UserConfig *out) {
 
 static void refresh_state_ui(Gui *g, const ManagerState *state);
 
+static INT_PTR CALLBACK saved_dialog_proc(HWND dialog, UINT msg, WPARAM wp, LPARAM lp) {
+    Gui *g = (Gui *)GetWindowLongPtrW(dialog, DWLP_USER);
+    if (msg == WM_INITDIALOG) {
+        g = (Gui *)lp;
+        SetWindowLongPtrW(dialog, DWLP_USER, lp);
+        theme_window_titlebar(g, dialog);
+        SendDlgItemMessageW(dialog, 302, WM_SETFONT, (WPARAM)g->font_bold, FALSE);
+        SendDlgItemMessageW(dialog, IDOK, WM_SETFONT, (WPARAM)g->font_bold, FALSE);
+        return TRUE;
+    }
+    if (!g) return FALSE;
+    switch (msg) {
+    case WM_CTLCOLORDLG:
+        return (INT_PTR)theme_bg_brush(g);
+    case WM_CTLCOLORSTATIC:
+        SetBkMode((HDC)wp, TRANSPARENT);
+        SetTextColor((HDC)wp, g->dark ? RGB(232,234,239) : RGB(29,39,53));
+        return (INT_PTR)theme_bg_brush(g);
+    case WM_DRAWITEM:
+        return SendMessageW(g->hwnd, WM_DRAWITEM, wp, lp);
+    case WM_COMMAND:
+        if (LOWORD(wp) != IDOK && LOWORD(wp) != IDCANCEL) return FALSE;
+        EndDialog(dialog, LOWORD(wp));
+        return TRUE;
+    case WM_CLOSE:
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    }
+    return FALSE;
+}
+
 static void do_save(Gui *g) {
     UserConfig cfg;
     char err[2048];
@@ -749,7 +952,10 @@ static void do_save(Gui *g) {
         return;
     }
     user_config_free(&cfg);
-    show_info_box(g, "MyAppNet", "配置已保存。代理运行中时，请停止后重新启动以应用更改。");
+    if (DialogBoxParamW(g_hInstance, MAKEINTRESOURCEW(301), g->hwnd,
+                        saved_dialog_proc, (LPARAM)g) == -1) {
+        show_info_box(g, "MyAppNet", "配置已保存。代理运行中时，请停止后重新启动以应用更改。");
+    }
 }
 
 /* Keep native checkbox input, keyboard and accessibility semantics. */
@@ -913,6 +1119,105 @@ static char *join_logs_utf8(const StrList *logs) {
  * status item absorbs leftover width (SS_RIGHT puts its text at the right
  * edge), so a second FAR item would be pushed away from the text. Place the
  * tick manually just left of the status text instead. */
+/* Sample independently of the faster GUI polling timer. Keep sampling when minimized so
+ * restoring the window shows recent history without a catch-up spike. */
+static void sample_traffic(Gui *g) {
+    ULONGLONG now = GetTickCount64();
+    uint64_t bytes[2];
+    divert_traffic_totals(bytes);
+    if (g->rate_time && now - g->rate_time < 500) return;
+    for (int i = 0; i < 2; ++i) {
+        double *points = g->rates[i];
+        if (!g->rate_time || now - g->rate_time > 30000) {
+            memset(points, 0, sizeof(g->rates[i]));
+        } else {
+            double seconds = (double)(now - g->rate_time) / 1000.0;
+            int steps = (int)round(seconds);
+            double rate = (double)(bytes[i] - g->last_bytes[i]) / seconds;
+            memmove(points, points + steps, (RATE_POINTS - steps) * sizeof(double));
+            for (int j = RATE_POINTS - steps; j < RATE_POINTS; ++j) points[j] = rate;
+        }
+        g->last_bytes[i] = bytes[i];
+    }
+    g->rate_time = now;
+    if (IsWindowVisible(g->hwnd) && !IsIconic(g->hwnd)) InvalidateRect(g->traffic, NULL, FALSE);
+}
+
+static COLORREF rate_mix(COLORREF a, COLORREF b, int alpha) {
+    int inv = 255 - alpha;
+    return RGB((GetRValue(a)*inv + GetRValue(b)*alpha)/255,
+               (GetGValue(a)*inv + GetGValue(b)*alpha)/255,
+               (GetBValue(a)*inv + GetBValue(b)*alpha)/255);
+}
+
+static void draw_traffic(Gui *g, HDC dc, RECT rect) {
+    int w = rect.right, h = rect.bottom;
+    int top = wl_int_from_96dpi(21, g->dpi);
+    if (w < 2 || h <= top + 4) return;
+    COLORREF ink[2] = {g->dark ? RGB(94,222,191) : RGB(0,121,102),
+                       g->dark ? RGB(124,185,255) : RGB(36,98,192)};
+    LOGBRUSH brush = {0};
+    GetObjectW(theme_bg_brush(g), sizeof(brush), &brush);
+    BITMAPINFO info = {0};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    DWORD *pixels = NULL;
+    HBITMAP bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, (void **)&pixels, NULL, 0);
+    if (!bmp) return;
+    int gap = wl_int_from_96dpi(14, g->dpi);
+    int pane = (w - gap) / 2;
+    int base = h - 2;
+    DWORD background = RGB(GetBValue(brush.lbColor), GetGValue(brush.lbColor), GetRValue(brush.lbColor));
+    for (int n = 0; n < w * h; ++n) pixels[n] = background;
+    /* Scale each direction independently so large downloads never flatten uploads. */
+    for (int i = 0; i < 2; ++i) {
+        int left = i ? w - pane : 0;
+        const double *values = g->rates[i];
+        double peak = 1.0;
+        for (int j = 0; j < RATE_POINTS; ++j) peak = fmax(peak, values[j]);
+        double previous = base;
+        for (int x = 0; x < pane; ++x) {
+            double position = (double)x * (RATE_POINTS - 1) / (pane - 1);
+            int k = (int)position;
+            if (k == RATE_POINTS - 1) --k;
+            double t = position - k;
+            t = t*t*(3.0 - 2.0*t);
+            double value = values[k]*(1-t) + values[k+1]*t;
+            double line = base - (base - top - 2) * value / peak;
+            if (!x) previous = line;
+            double middle = (line + previous) * 0.5;
+            double radius = 1.25 + fabs(line - previous) * 0.5;
+            for (int y = top; y <= base; ++y) {
+                COLORREF color = brush.lbColor;
+                if (y > line) {
+                    double fraction = (base - y) / (base - line);
+                    color = rate_mix(color, ink[i], 52 + (int)(88 * fraction));
+                }
+                double edge = radius - fabs(y - middle);
+                if (edge > 0) color = rate_mix(color, ink[i], (int)(fmin(edge, 1.0) * (middle == base ? 90 : 245)));
+                pixels[y*w+left+x] = RGB(GetBValue(color), GetGValue(color), GetRValue(color));
+            }
+            previous = line;
+        }
+    }
+    SetDIBitsToDevice(dc, 0, 0, w, h, 0, 0, 0, h, pixels, &info, DIB_RGB_COLORS);
+    DeleteObject(bmp);
+    static const WCHAR *units[] = {L"B/s", L"KB/s", L"MB/s", L"GB/s"};
+    for (int i = 0; i < 2; ++i) {
+        double rate = g->rates[i][RATE_POINTS-1];
+        int unit = 0;
+        while (rate >= 1024 && unit < 3) { rate /= 1024; ++unit; }
+        WCHAR text[48];
+        swprintf_s(text, ARRAYSIZE(text), L"%ls %.*f %ls", i ? L"↓" : L"↑", unit ? 1 : 0, rate, units[unit]);
+        RECT bounds = {i ? w - pane : 0, 0, i ? w : pane, top};
+        SetTextColor(dc, ink[i]);
+        DrawTextW(dc, text, -1, &bounds, DT_SINGLELINE | DT_VCENTER | DT_CENTER);
+    }
+}
+
 static void draw_status_badge(Gui *g, HDC dc, RECT area, const WCHAR *label) {
     int saved = SaveDC(dc);
     FillRect(dc, &area, theme_bg_brush(g));
@@ -1061,8 +1366,8 @@ static WLItem *build_layout_tree(Gui *g) {
     WLItem *header = wl_box(0, header_margins, 10);
     wl_bind(header, g->header_composite);
     WLItem *iv = wl_imageview(g->app_icon, dpi);
-    iv->min_size = wlsize(wl_int_from_96dpi(42, dpi), wl_int_from_96dpi(42, dpi));
-    iv->max_size = wlsize(wl_int_from_96dpi(42, dpi), wl_int_from_96dpi(42, dpi));
+    iv->min_size = wlsize(wl_int_from_96dpi(60, dpi), wl_int_from_96dpi(60, dpi));
+    iv->max_size = wlsize(wl_int_from_96dpi(60, dpi), wl_int_from_96dpi(60, dpi));
     wl_bind(iv, g->icon_static);
     wl_item_add(header, iv);
     /* title composite: VBox spacing 1 */
@@ -1171,16 +1476,19 @@ static WLItem *build_layout_tree(Gui *g) {
     WLItem *save = wl_button(L"保存配置", g->font_bold, dpi);
     save->min_size = wlsize(wl_int_from_96dpi(108, dpi), wl_int_from_96dpi(32, dpi));
     wl_button_measure(save, g->save_button);
+    save->max_size.width = save->min_size.width;
     wl_bind(save, g->save_button);
     wl_item_add(buttons, save);
     WLItem *start = wl_button(L"启动代理", g->font_bold, dpi);
     start->min_size = wlsize(wl_int_from_96dpi(108, dpi), wl_int_from_96dpi(32, dpi));
     wl_button_measure(start, g->start_button);
+    start->max_size.width = start->min_size.width;
     wl_bind(start, g->start_button);
     wl_item_add(buttons, start);
     WLItem *theme = wl_button(L"深色模式", g->font_bold, dpi);
     theme->min_size = wlsize(wl_int_from_96dpi(108, dpi), wl_int_from_96dpi(32, dpi));
     wl_button_measure(theme, g->theme_button);
+    theme->max_size.width = theme->min_size.width;
     wl_bind(theme, g->theme_button);
     wl_item_add(buttons, theme);
     wl_item_add(root, buttons);
@@ -1209,7 +1517,188 @@ static WLItem *build_layout_tree(Gui *g) {
     return root;
 }
 
+#define SLIDE_TIMER 73  /* Four consecutive button timers. */
+#define RETURN_TIMER (SLIDE_TIMER + 4)  /* Two independent groups. */
+#define RATE_TIMER (RETURN_TIMER + 2)
+
+static HWND slide_button(Gui *g, int index) {
+    HWND controls[] = {g->choose_button, g->save_button, g->start_button, g->theme_button};
+    return controls[index];
+}
+
+static void stop_slide(Gui *g, int index) {
+    if (g->slides[index].start) KillTimer(g->hwnd, SLIDE_TIMER + index);
+    g->slides[index].start = 0;
+}
+
+/* Start evenly spaced. Each button can borrow all free space in the row. */
+static void layout_action_lanes(Gui *g) {
+    RECT row, column;
+    GetClientRect(g->buttons_row, &row);
+    GetWindowRect(g->startup_column, &column);
+    MapWindowPoints(NULL, g->buttons_row, (POINT *)&column, 2);
+    int margin = wl_int_from_96dpi(9, g->dpi);
+    int gap = wl_int_from_96dpi(8, g->dpi);
+    int width = wl_int_from_96dpi(108, g->dpi);
+    int first = margin + (column.right - column.left) + gap;
+    int space = row.right - margin - first - 2 * gap;
+    SetWindowPos(g->startup_column, NULL, margin, column.top, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    if (space < 3 * width) return;
+    for (int i = 0; i < 3; ++i) {
+        struct ButtonSlide *slide = &g->slides[i + 1];
+        slide->left = first + i * (width + gap);
+        slide->right = slide->left + space - 3 * width;
+        int home = slide->left + MulDiv(space - 3 * width, 2 * i + 1, 6);
+        HWND button = slide_button(g, i + 1);
+        RECT r;
+        GetWindowRect(button, &r);
+        MapWindowPoints(NULL, g->buttons_row, (POINT *)&r, 2);
+        SetWindowPos(button, NULL, home, r.top, width,
+                     r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+/* Push only neighbors that would otherwise lose their minimum gap. Work
+ * outwards from the moving button, then move the outermost control first. */
+static void move_action_group(Gui *g, int index, int x, int direction, int pitch) {
+    int last = index;
+    for (int i = index + direction; i >= 1 && i <= 3; i += direction) {
+        RECT r;
+        GetWindowRect(slide_button(g, i), &r);
+        MapWindowPoints(NULL, g->buttons_row, (POINT *)&r, 2);
+        int boundary = x + (i - index) * pitch;
+        if (direction * (r.left - boundary) >= 0) break;
+        last = i;
+    }
+    for (int i = last; ; i -= direction) {
+        HWND h = slide_button(g, i);
+        RECT r;
+        GetWindowRect(h, &r);
+        MapWindowPoints(NULL, g->buttons_row, (POINT *)&r, 2);
+        SetWindowPos(h, NULL, x + (i - index) * pitch, r.top, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if (i == index) break;
+    }
+}
+
+/* The picker and the action row return independently. Keep the path clear
+ * so a returning button cannot run into a stationary pointer. */
+static void return_buttons(Gui *g, int group) {
+    int first = group ? 1 : 0, last = group ? 3 : 0;
+    POINT cursor;
+    if (GetCapture() || !GetCursorPos(&cursor)) return;
+    HWND parent = GetParent(slide_button(g, first));
+    ScreenToClient(parent, &cursor);
+    int margin = wl_int_from_96dpi(48, g->dpi);
+    RECT r[4];
+    bool moved = false;
+    for (int i = first; i <= last; ++i) {
+        struct ButtonSlide *slide = &g->slides[i];
+        if (slide->start) return;
+        GetWindowRect(slide_button(g, i), &r[i]);
+        MapWindowPoints(NULL, parent, (POINT *)&r[i], 2);
+        if (r[i].left == slide->home) continue;
+        moved = true;
+        RECT path = r[i];
+        if (slide->home < path.left) path.left = slide->home;
+        else path.right += slide->home - path.left;
+        InflateRect(&path, margin, margin);
+        if (PtInRect(&path, cursor)) {
+            g->return_start[group] = 0;
+            return;
+        }
+    }
+    if (!moved) {
+        KillTimer(g->hwnd, RETURN_TIMER + group);
+        g->return_start[group] = 0;
+        return;
+    }
+    ULONGLONG now = GetTickCount64();
+    if (!g->return_start[group]) {
+        for (int i = first; i <= last; ++i) g->slides[i].return_from = r[i].left;
+        g->return_start[group] = now;
+        SetTimer(g->hwnd, RETURN_TIMER + group, 15, NULL);
+    }
+    double t = fmin(1.0, (double)(now - g->return_start[group]) / 934.0);
+    double ease = t * t * (3.0 - 2.0 * t);
+    for (int i = first; i <= last; ++i) {
+        struct ButtonSlide *slide = &g->slides[i];
+        int x = slide->return_from + (int)round((slide->home - slide->return_from) * ease);
+        if (x != r[i].left) SetWindowPos(slide_button(g, i), NULL, x, r[i].top, 0, 0,
+                                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+static void button_dodge(Gui *g, int index, bool tick) {
+    struct ButtonSlide *slide = &g->slides[index];
+    HWND control = slide_button(g, index);
+    if (!control || tick != (slide->start != 0)) return;
+    POINT cursor;
+    if (GetCapture() || !IsWindowVisible(g->hwnd) || IsIconic(g->hwnd) ||
+        GetForegroundWindow() != g->hwnd || !GetCursorPos(&cursor)) {
+        stop_slide(g, index);
+        return;
+    }
+    RECT button;
+    HWND parent = GetParent(control);
+    GetWindowRect(control, &button);
+    MapWindowPoints(NULL, parent, (POINT *)&button, 2);
+    ScreenToClient(parent, &cursor);
+    if (!tick && !PtInRect(&button, cursor)) return;
+    int width = button.right - button.left;
+    int left = slide->left, right = slide->right;
+    if (index == 0) {
+        RECT row, hint;
+        GetClientRect(parent, &row);
+        GetWindowRect(g->apps_hint_static, &hint);
+        MapWindowPoints(NULL, parent, (POINT *)&hint, 2);
+        left = hint.right + wl_int_from_96dpi(8, g->dpi);
+        right = row.right - width;
+    }
+    int target = 2 * cursor.x < left + right + width ? right : left;
+    if (right <= left || target == button.left) {
+        stop_slide(g, index);
+        return;
+    }
+    ULONGLONG now = GetTickCount64();
+    if (!tick) {
+        BOOL animate = TRUE;
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
+        if (!animate || !SetTimer(g->hwnd, SLIDE_TIMER + index, 15, NULL)) return;
+        int group = index != 0;
+        g->return_start[group] = 0;
+        SetTimer(g->hwnd, RETURN_TIMER + group, 50, NULL);
+        /* Only the hovered button drives the row. */
+        if (index) {
+            for (int i = 1; i <= 3; ++i) if (i != index) stop_slide(g, i);
+        }
+    }
+    /* Restart easing from the current position when the pointer crosses over. */
+    if (!tick || target != slide->target) {
+        slide->origin = button.left;
+        slide->target = target;
+        slide->start = now;
+        return;
+    }
+    double t = fmin(1.0, (double)(now - slide->start) / 800.0);
+    double remaining = 1.0 - t;
+    int x = target + (int)round((slide->origin - target) * remaining * remaining);
+    if (!index) {
+        SetWindowPos(control, NULL, x, button.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    } else if (x != button.left) {
+        move_action_group(g, index, x, x < button.left ? -1 : 1, width + wl_int_from_96dpi(8, g->dpi));
+    }
+    if (x == target) {
+        stop_slide(g, index);
+    }
+}
+
 static void do_layout(Gui *g) {
+    for (int i = 0; i < 4; ++i) {
+        stop_slide(g, i);
+        g->slides[i].left = g->slides[i].right = 0;
+    }
     RECT rc;
     GetClientRect(g->hwnd, &rc);
     WLSize size = wlsize(rc.right - rc.left, rc.bottom - rc.top);
@@ -1222,13 +1711,79 @@ static void do_layout(Gui *g) {
     wl_ctx_init(&ctx, g->dpi, hdc);
     wl_layout_tree(g->layout_root, size, &ctx);
     wl_apply(g->layout_root);
+    layout_action_lanes(g);
+    for (int i = 0; i < 2; ++i) {
+        KillTimer(g->hwnd, RETURN_TIMER + i);
+        g->return_start[i] = 0;
+    }
+    for (int i = 0; i < 4; ++i) {
+        HWND button = slide_button(g, i);
+        RECT bounds;
+        GetWindowRect(button, &bounds);
+        MapWindowPoints(NULL, GetParent(button), (POINT *)&bounds, 2);
+        g->slides[i].home = bounds.left;
+    }
+    /* Bound the label to its measured text rather than the flexible row. */
+    RECT hint_rect;
+    GetClientRect(g->apps_hint_static, &hint_rect);
+    WCHAR hint_text[256];
+    int hint_len = GetWindowTextW(g->apps_hint_static, hint_text, ARRAYSIZE(hint_text));
+    SIZE hint_size = {0};
+    if (hdc) {
+        HGDIOBJ old_font = SelectObject(hdc, g->font_bold);
+        GetTextExtentPoint32W(hdc, hint_text, hint_len, &hint_size);
+        SelectObject(hdc, old_font);
+        if (hint_size.cx > 0 && hint_size.cx + 2 < hint_rect.right)
+            SetWindowPos(g->apps_hint_static, NULL, 0, 0, hint_size.cx + 2, hint_rect.bottom,
+                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     wl_ctx_free(&ctx);
     if (hdc) ReleaseDC(g->hwnd, hdc);
+    /* Reserve a compact title stack on the left and a graph between it
+     * and the right-aligned badge. Collapse only the graph on narrow windows. */
+    RECT header, title;
+    GetClientRect(g->header_composite, &header);
+    GetWindowRect(g->title_composite, &title);
+    MapWindowPoints(NULL, g->header_composite, (POINT *)&title, 2);
+    HWND labels[] = {g->title_static, g->subtitle_static, g->credit_static};
+    RECT bounds[3];
+    int widest = 0;
+    for (int k = 0; k < 3; ++k) {
+        GetWindowRect(labels[k], &bounds[k]);
+        MapWindowPoints(NULL, g->title_composite, (POINT *)&bounds[k], 2);
+        int width = bounds[k].right - bounds[k].left;
+        if (width > widest) widest = width;
+    }
+    int pad = wl_int_from_96dpi(9, g->dpi);
+    int start = title.left + widest + 2 * pad;
+    int end = header.right - wl_int_from_96dpi(135, g->dpi);
+    int available = end - start;
+    bool show = available >= wl_int_from_96dpi(210, g->dpi);
+    int title_width = show ? widest + 2 * pad : title.right - title.left;
+    SetWindowPos(g->title_composite, NULL, title.left, title.top, title_width, title.bottom-title.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    for (int k = 0; k < 3; ++k) {
+        int width = bounds[k].right - bounds[k].left;
+        SetWindowPos(labels[k], NULL, (title_width-width)/2, bounds[k].top, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    int graph_width = wl_int_from_96dpi(260, g->dpi);
+    if (graph_width > available) graph_width = available;
+    int graph_height = wl_int_from_96dpi(54, g->dpi);
+    if (show) {
+        SetWindowPos(g->traffic, HWND_TOP, start + (available-graph_width)/2,
+                     (header.bottom-graph_height)/2, graph_width, graph_height,
+                     SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    } else ShowWindow(g->traffic, SW_HIDE);
 }
 
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     Gui *g = (Gui *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     switch (msg) {
+    case WM_NCHITTEST: {
+        LRESULT hit = DefWindowProcW(hwnd, msg, wp, lp);
+        return hit == HTCLIENT ? HTCAPTION : hit;
+    }
     case WM_CREATE: {
         CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
         g = (Gui *)cs->lpCreateParams;
@@ -1273,7 +1828,14 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
         return 0;
+    case WM_SHOWWINDOW:
+        if (g) set_logo_animation(g, wp && !IsIconic(hwnd));
+        break;
+    case WM_SETTINGCHANGE:
+        if (g) set_logo_animation(g, IsWindowVisible(hwnd) && !IsIconic(hwnd));
+        break;
     case WM_SIZE:
+        if (g) set_logo_animation(g, wp != SIZE_MINIMIZED && IsWindowVisible(hwnd));
         if (g && wp != SIZE_MINIMIZED && g->layout_root) do_layout(g);
         return 0;
     case WM_ERASEBKGND:
@@ -1329,7 +1891,28 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         buf[0] = 0;
         GetWindowTextW(ctrl, buf, ARRAYSIZE(buf));
         SetBkMode(hdc, TRANSPARENT);
-        if (ctrl == g->status_static) {
+        if (ctrl == g->traffic) {
+            draw_traffic(g, hdc, rc);
+        } else if (ctrl == g->title_static) {
+            FillRect(hdc, &rc, theme_bg_brush(g));
+            SIZE extent = {0};
+            int count = lstrlenW(buf);
+            GetTextExtentPoint32W(hdc, buf, count, &extent);
+            int left = (rc.right - extent.cx) / 2;
+            int top = (rc.bottom - extent.cy) / 2;
+            /* Clip the same shaped word to each color band to preserve kerning. */
+            COLORREF first = g->dark ? RGB(103, 227, 204) : RGB(0, 112, 110);
+            COLORREF last = g->dark ? RGB(137, 180, 255) : RGB(42, 80, 181);
+            int span = extent.cx > 1 ? extent.cx : 1;
+            for (int offset = 0; offset < span; offset += 4) {
+                int remain = span - offset;
+                SetTextColor(hdc, RGB((GetRValue(first)*remain + GetRValue(last)*offset)/span,
+                                      (GetGValue(first)*remain + GetGValue(last)*offset)/span,
+                                      (GetBValue(first)*remain + GetBValue(last)*offset)/span));
+                RECT clip = {left + offset, 0, left + offset + 4, rc.bottom};
+                ExtTextOutW(hdc, left, top, ETO_CLIPPED, &clip, buf, (UINT)count, NULL);
+            }
+        } else if (ctrl == g->status_static) {
             draw_status_badge(g, hdc, rc, buf);
         } else if (dis->CtlType == ODT_STATIC && dis->CtlID == 1) {
             HBRUSH bg = theme_bg_brush(g);
@@ -1412,7 +1995,10 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_TIMER:
-        if (g) poll_tick(g);
+        if (g && wp >= SLIDE_TIMER && wp < SLIDE_TIMER + 4) button_dodge(g, (int)(wp - SLIDE_TIMER), true);
+        else if (g && (wp == RETURN_TIMER || wp == RETURN_TIMER + 1)) return_buttons(g, (int)(wp - RETURN_TIMER));
+        else if (g && wp == RATE_TIMER) sample_traffic(g);
+        else if (g) poll_tick(g);
         return 0;
     case WM_TRAYICON: {
         if (!g) break;
@@ -1428,6 +2014,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                      ? "停止代理" : "启动代理";
             manager_state_free(&state);
             WCHAR *tw = utf8_to_wide(toggle);
+            AppendMenuW(menu, MF_STRING, IDC_SAVE_BUTTON, L"保存配置");
             AppendMenuW(menu, MF_STRING, ID_TRAY_TOGGLE, tw);
             free(tw);
             AppendMenuW(menu, MF_STRING, ID_TRAY_THEME, g->dark ? L"浅色模式" : L"深色模式");
@@ -1480,6 +2067,19 @@ static void set_edit_from_list(HWND h, const StrList *l) {
     free(j);
 }
 
+/* Route non-interactive child clicks directly to the top-level move loop.
+ * Native hit testing through several nested child windows is unreliable. */
+static bool is_drag_surface(const Gui *g, HWND target) {
+    if (!IsChild(g->hwnd, target)) return false;
+    for (HWND h = target; h && h != g->hwnd; h = GetParent(h)) {
+        if (h == g->credit_static) return false;
+        WCHAR cls[32];
+        if (!GetClassNameW(h, cls, ARRAYSIZE(cls))) return false;
+        if (!lstrcmpiW(cls, L"Edit") || !lstrcmpiW(cls, L"Button")) return false;
+    }
+    return true;
+}
+
 static bool create_controls(Gui *g, const ManagerState *initial, char *err, size_t errlen) {
     (void)err; (void)errlen;
     g->root_composite = make_container(g->hwnd, IDC_ROOT_COMPOSITE);
@@ -1489,9 +2089,10 @@ static bool create_controls(Gui *g, const ManagerState *initial, char *err, size
                                      WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
                                      0, 0, 0, 0, g->header_composite,
                                      (HMENU)(INT_PTR)IDC_ICON_STATIC, g_hInstance, g);
-    g->title_static = make_static(g->title_composite, IDC_TITLE_STATIC, L"MyAppNet", g->font_title, 0);
+    g->title_static = make_static(g->title_composite, IDC_TITLE_STATIC, L"MyAppNet", g->font_title, SS_OWNERDRAW);
     g->subtitle_static = make_static(g->title_composite, IDC_SUBTITLE_STATIC, L"按应用与域名转发 TCP 流量", g->font_normal, 0);
     g->credit_static = make_static(g->title_composite, IDC_CREDIT_STATIC, L"by super1207 · " APP_VERSION, g->font_link, 0);
+    g->traffic = make_static(g->header_composite, IDC_TRAFFIC, L"", g->font_bold, SS_OWNERDRAW);
     g->status_static = make_static(g->header_composite, IDC_STATUS_STATIC, L"已停止", g->font_status, SS_OWNERDRAW);
     g->separator = make_container(g->root_composite, IDC_SEPARATOR);
 
@@ -1712,7 +2313,7 @@ int run_desktop(Manager *mgr, bool tray_start, char *err, size_t errlen) {
     g.dpi = screen_dpi > 0 ? screen_dpi : 96;
     g.font_normal = make_font(L"Microsoft YaHei UI", 9, false, g.dpi);
     g.font_bold = make_font(L"Microsoft YaHei UI", 9, true, g.dpi);
-    g.font_title = make_font(L"Microsoft YaHei UI", 16, true, g.dpi);
+    g.font_title = make_font(L"Segoe UI Black", 21, true, g.dpi);
     g.font_small = make_font(L"Microsoft YaHei UI", 8, false, g.dpi);
     g.font_status = make_font(L"Microsoft YaHei UI", 10, true, g.dpi);
     g.font_tick = make_font(L"Microsoft YaHei UI", 20, true, g.dpi);
@@ -1817,11 +2418,26 @@ int run_desktop(Manager *mgr, bool tray_start, char *err, size_t errlen) {
     /* Walk leaves initial focus to the first tab stop, which is the apps
      * edit (the Z-order default would pick the last created button). */
     if (!tray_start) SetFocus(g.apps_edit);
+    sample_traffic(&g);
+    SetTimer(hwnd, RATE_TIMER, 1000, NULL);
     SetTimer(hwnd, 1, 400, NULL);
     if (g.auto_start_proxy) do_start_stop(&g);
     poll_tick(&g);
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (msg.message == WM_MOUSEMOVE || msg.message == WM_NCMOUSEMOVE) {
+            for (int i = 0; i < 4; ++i) {
+                if (msg.hwnd == slide_button(&g, i)) {
+                    button_dodge(&g, i, false);
+                    break;
+                }
+            }
+        }
+        if (msg.message == WM_LBUTTONDOWN && is_drag_surface(&g, msg.hwnd)) {
+            ReleaseCapture();
+            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(msg.pt.x, msg.pt.y));
+            continue;
+        }
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB &&
             GetAncestor(msg.hwnd, GA_ROOT) == hwnd) {
             gui_cycle_focus(&g, (GetKeyState(VK_SHIFT) & 0x8000) != 0);

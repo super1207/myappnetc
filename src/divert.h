@@ -29,6 +29,7 @@ typedef struct DivertProxy DivertProxy;
 /* Successful setup transfers the upstream socket and optional owned prefix. */
 typedef struct {
     SOCKET upstream;
+    bool proxied;
     char *host; /* Owned until relay_close, including failed setup. */
     uint8_t *prefix;
     size_t len;
@@ -61,6 +62,8 @@ typedef struct DivertOptions {
 
 void divert_target_rule_init(DivertTargetRule *r);
 void divert_target_rule_free(DivertTargetRule *r);
+/* Process-wide payload totals, indexed by upload and download. */
+void divert_traffic_totals(uint64_t bytes[2]);
 void divert_config_init(DivertConfig *c);
 void divert_config_free(DivertConfig *c);
 void divert_config_copy(DivertConfig *dst, const DivertConfig *src);
