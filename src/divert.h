@@ -55,6 +55,7 @@ typedef struct DivertOptions {
     void *handler_ctx;
     DivertLogFn logger;
     void *logger_ctx;
+    int16_t windivert_priority;
     bool allow_unknown_direct;
 } DivertOptions;
 

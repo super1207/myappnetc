@@ -2,7 +2,6 @@
 #include "domain.h"
 #include "forward.h"
 #include "relayport.h"
-#include "driver_svc.h"
 #include "windivert_embed.h"
 #include "divert.h"
 #include <string.h>
@@ -14,7 +13,6 @@ typedef struct Session {
     HANDLE done_event;
     HANDLE thread;
     HANDLE ready_thread;
-    bool owns_driver;
     DivertProxy *proxy;
     Forwarder *forwarder;
     char *runtime_dir;
@@ -30,7 +28,6 @@ struct Manager {
     StrList logs;
     Session *running;
     Session *finished;    /* completed sessions awaiting reap (GUI thread) */
-    bool cleaning;
 };
 
 const char *manager_status_string(ManagerStatus s) {
@@ -135,25 +132,11 @@ typedef struct {
 } SessionArg;
 
 static void session_finish(Manager *m, Session *current, const char *run_err) {
-    bool owns_driver;
     EnterCriticalSection(&m->mu);
     if (m->running != current) {
         LeaveCriticalSection(&m->mu);
         return;
     }
-    m->cleaning = true;
-    m->status = MGR_STOPPING;
-    owns_driver = current->owns_driver;
-    LeaveCriticalSection(&m->mu);
-
-    char unload_err[1024];
-    unload_err[0] = 0;
-    int unload_rc = 0;
-    if (owns_driver)
-        unload_rc = unload_windivert_driver(unload_err, sizeof(unload_err));
-
-    EnterCriticalSection(&m->mu);
-    m->cleaning = false;
     if (run_err && *run_err) {
         m->status = MGR_ERROR;
         free(m->last_error);
@@ -167,25 +150,6 @@ static void session_finish(Manager *m, Session *current, const char *run_err) {
         m->last_error = xstrdup("");
         append_log_locked(m, "代理已停止。");
     }
-    if (!owns_driver) {
-        append_log_locked(m, "WinDivert 驱动由其他程序加载，本次未卸载。");
-        current->next_finished = m->finished;
-        m->finished = current;
-        m->running = NULL;
-        LeaveCriticalSection(&m->mu);
-        return;
-    }
-    if (unload_rc != 0) {
-        char *line = xasprintf("未能卸载 WinDivert 驱动：%s", unload_err);
-        append_log_locked(m, line);
-        free(line);
-        current->next_finished = m->finished;
-        m->finished = current;
-        m->running = NULL;
-        LeaveCriticalSection(&m->mu);
-        return;
-    }
-    append_log_locked(m, "WinDivert 驱动已卸载。");
     /* Do not publish the session for GUI reaping until all cleanup that uses
      * Manager has completed. The run thread signals done_event immediately
      * after this function returns; a GUI poll can then wait for the thread
@@ -288,6 +252,7 @@ int manager_start(Manager *m, const UserConfig *cfg_in, char *err, size_t errlen
     }
     DivertOptions opts;
     memset(&opts, 0, sizeof(opts));
+    opts.windivert_priority = (int16_t)cleaned.windivert_priority;
     opts.allow_unknown_direct = cleaned.allow_unknown_direct;
     opts.dll_dir = runtime_dir;
     opts.handler = forwarder_handle;
@@ -304,7 +269,7 @@ int manager_start(Manager *m, const UserConfig *cfg_in, char *err, size_t errlen
         return -1;
     }
     EnterCriticalSection(&m->mu);
-    if (m->running != NULL || m->cleaning) {
+    if (m->running != NULL) {
         LeaveCriticalSection(&m->mu);
         divert_free(proxy);
         forwarder_free(handler);
@@ -328,7 +293,6 @@ int manager_start(Manager *m, const UserConfig *cfg_in, char *err, size_t errlen
     session->runtime_dir = runtime_dir;
     session->done_event = CreateEventA(NULL, TRUE, FALSE, NULL);
     if (!session->done_event) goto start_failed;
-    session->owns_driver = !windivert_service_present();
     SessionArg *ready = xmalloc(sizeof(*ready));
     ready->mgr = m;
     ready->session = session;

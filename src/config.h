@@ -8,6 +8,7 @@ typedef struct {
     StrList apps;
     char *socks5;
     StrList domains;
+    int windivert_priority;
     long long relay_port; /* 0 = auto */
     bool dark_theme;
     bool allow_unknown_direct;

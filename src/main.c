@@ -12,12 +12,17 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmd
     (void)nCmdShow;
     g_hInstance = hInstance;
     sock_init_once();
+    char err[2048] = {0};
     if (!acquire_single_instance()) {
-        show_notice("MyAppNet", "MyAppNet 已在运行。\n\n如果看不到窗口，请检查系统托盘：右键图标可打开主窗口或退出。");
+        DWORD error = GetLastError();
+        if (error == ERROR_ALREADY_EXISTS) {
+            show_notice("MyAppNet", "此路径下的 MyAppNet 已在运行。\n\n如果看不到窗口，请检查系统托盘：右键图标可打开主窗口或退出。");
+        } else {
+            set_err_win32(err, sizeof(err), "检查程序实例失败：", error);
+            show_fatal_error("MyAppNet", err);
+        }
         return 0;
     }
-    char err[2048];
-    err[0] = 0;
     char *config_path = default_config_path(err, sizeof(err));
     if (!config_path) {
         show_fatal_error("MyAppNet", err);

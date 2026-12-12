@@ -31,6 +31,7 @@ struct DivertProxy {
     void *default_handler_ctx;   /* owned ctx for built-in socks handler, if any */
     DivertLogFn logger;
     void *logger_ctx;
+    int16_t windivert_priority;
     bool allow_unknown_direct;
     HANDLE ready_event;
     HANDLE cancel_event;

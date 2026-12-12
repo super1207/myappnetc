@@ -144,8 +144,8 @@ static int socks_handler(void *ctx, HANDLE cancel, SOCKET conn, const AddrPort *
 
 void divert_log_ready(DivertProxy *p) {
     if (!p->logger) return;
-    char *line = xasprintf("转发引擎已就绪（IPv4/IPv6，端口 %u）。进程归属不明时%s；映射失败时阻止。",
-                           p->relay_port, p->allow_unknown_direct ? "允许直连" : "阻止连接（包括未选应用）");
+    char *line = xasprintf("转发引擎已就绪（IPv4/IPv6，端口 %u，优先级 %d）。进程归属不明时%s；映射失败时阻止。",
+                           p->relay_port, p->windivert_priority, p->allow_unknown_direct ? "允许直连" : "阻止连接（包括未选应用）");
     p->logger(p->logger_ctx, line);
     free(line);
 }
@@ -364,6 +364,7 @@ DivertProxy *divert_new(const DivertConfig *cfg_in, const DivertOptions *opts, c
         p->dll_dir = exe_directory_utf8();
         if (!p->dll_dir) p->dll_dir = xstrdup(".");
     }
+    p->windivert_priority = opts ? opts->windivert_priority : 0;
     p->allow_unknown_direct = opts && opts->allow_unknown_direct;
     if (opts && opts->logger) {
         p->logger = opts->logger;

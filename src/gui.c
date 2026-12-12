@@ -146,6 +146,7 @@ void show_notice(const char *title, const char *message) {
 
 typedef struct {
     Manager *mgr;
+    int windivert_priority;
     long long relay_port;
     bool allow_unknown_direct;
     HWND hwnd;
@@ -634,6 +635,7 @@ static void restore_window(Gui *g) {
 
 static void read_config_from_ui(Gui *g, UserConfig *out) {
     user_config_init(out);
+    out->windivert_priority = g->windivert_priority;
     out->relay_port = g->relay_port;
     out->allow_unknown_direct = g->allow_unknown_direct;
     out->dark_theme = g->dark;
@@ -704,7 +706,7 @@ static void do_exit(Gui *g) {
     if (g->exiting) return;
     g->exiting = true;
     /* Stop the proxy first and wait for the engine to finish (connections
-     * closed, driver unloaded) before closing the window and quitting. */
+     * closed, driver handle released) before closing the window and quitting. */
     char serr[512];
     serr[0] = 0;
     (void)manager_shutdown(g->mgr, -1, serr, sizeof(serr));
@@ -1533,6 +1535,7 @@ int run_desktop(Manager *mgr, char *err, size_t errlen) {
     g.bg_dark = CreateSolidBrush(RGB(0x1E, 0x22, 0x28));
     g.surface_dark = CreateSolidBrush(EDIT_DARK_BACKGROUND);
     g.btn_dark = CreateSolidBrush(RGB(0x33, 0x39, 0x45));
+    g.windivert_priority = initial.config.windivert_priority;
     g.relay_port = initial.config.relay_port;
     g.allow_unknown_direct = initial.config.allow_unknown_direct;
     g.dark = initial.config.dark_theme;

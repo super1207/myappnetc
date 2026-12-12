@@ -452,7 +452,7 @@ int divert_run_internal(DivertProxy *p, char *err, size_t errlen) {
     }
     {
         char *filter = divert_packet_filter(&p->target_set, p->relay_port);
-        rc.driver = divert_driver_open(p->dll_dir, filter, lerr, sizeof(lerr));
+        rc.driver = divert_driver_open(p->dll_dir, filter, p->windivert_priority, lerr, sizeof(lerr));
         free(filter);
         if (!rc.driver) {
             set_err(err, errlen, "%s", lerr);
@@ -534,7 +534,7 @@ stop:
     divert_router_free(rc.router);
     divert_matcher_free(rc.matcher);
     divert_flow_table_free(rc.table);
-    divert_driver_close(rc.driver);
+    divert_driver_close(rc.driver, p->dll_dir);
     rc.driver = NULL;
     {
         int rc_fail;
