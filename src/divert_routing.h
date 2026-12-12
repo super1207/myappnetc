@@ -20,7 +20,7 @@ typedef struct DivertRouter DivertRouter;
 
 DivertRouter *divert_router_new(const DivertTargetSet *targets, DivertFlowTable *table,
                                 DivertOwnerFn owner, void *owner_ctx,
-                                DivertInjectFn inject, void *inject_ctx);
+                                DivertInjectFn inject, void *inject_ctx, bool allow_unknown_direct);
 void divert_router_free(DivertRouter *r);
 void divert_router_process(DivertRouter *r, uint8_t *raw, size_t len, DivertAddress *addr);
 void divert_router_expire(DivertRouter *r, int64_t now_ms_value);

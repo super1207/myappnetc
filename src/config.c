@@ -17,7 +17,7 @@ void user_config_free(UserConfig *c) {
     sl_free(&c->apps);
     sl_free(&c->domains);
     free(c->socks5);
-    user_config_init(c);
+    memset(c, 0, sizeof(*c));
 }
 void user_config_copy(UserConfig *dst, const UserConfig *src) {
     user_config_init(dst);
@@ -28,6 +28,7 @@ void user_config_copy(UserConfig *dst, const UserConfig *src) {
     free(dst->socks5);
     dst->socks5 = xstrdup(src->socks5 ? src->socks5 : "");
     dst->relay_port = src->relay_port;
+    dst->allow_unknown_direct = src->allow_unknown_direct;
     dst->dark_theme = src->dark_theme;
     dst->legacy_filters_cleared = src->legacy_filters_cleared;
 }
@@ -66,21 +67,12 @@ static int cmp_qsort(const void *a, const void *b) {
 int validate_user_config(UserConfig *cfg, char *err, size_t errlen) {
     cfg->legacy_filters_cleared = false;
     user_config_clean(cfg);
-    if (cfg->apps.len == 0) {
-        set_err(err, errlen, "请至少添加一个应用程序文件名或完整路径");
+    if (cfg->relay_port < 0 || cfg->relay_port > 65535) {
+        set_err(err, errlen, "本地中继端口必须在 1-65535 之间；留空则自动选择");
         return -1;
     }
-    if (cfg->relay_port != 0) {
-        if (cfg->relay_port < 1 || cfg->relay_port > 65535) {
-            set_err(err, errlen, "本地中继端口必须在 1-65535 之间；留空则自动选择");
-            return -1;
-        }
-        AddrPort ap;
-        if (addrport_parse(cfg->socks5, &ap) && (long long)ap.port == cfg->relay_port) {
-            set_err(err, errlen, "本地中继端口不能与 SOCKS5 端口相同");
-            return -1;
-        }
-    }
+    if (divert_validate_endpoints(&cfg->apps, cfg->socks5, (uint16_t)cfg->relay_port, err, errlen))
+        return -1;
     for (size_t i = 0; i < cfg->domains.len; i++) {
         char derr[512];
         char *nd = normalize_domain(cfg->domains.items[i], derr, sizeof(derr));
@@ -136,13 +128,17 @@ static int json_str_list(const JsonVal *v, StrList *out, char *detail, size_t dl
 }
 
 int load_user_config(const char *path, UserConfig *out, char *err, size_t errlen) {
-    user_config_init(out);
-    FILE *f = fopen(path, "rb");
+    memset(out, 0, sizeof(*out));
+    WCHAR *wide = utf8_to_wide(path);
+    FILE *f = _wfopen(wide, L"rb");
+    int open_error = errno;
+    free(wide);
     if (!f) {
-        if (errno == ENOENT) {
+        if (open_error == ENOENT) {
+            user_config_init(out);
             return 0; /* default config */
         }
-        set_err(err, errlen, "read configuration: %s", strerror(errno));
+        set_err(err, errlen, "read configuration: %s", strerror(open_error));
         return -1;
     }
     StrBuf b; sb_init(&b);
@@ -185,7 +181,7 @@ int load_user_config(const char *path, UserConfig *out, char *err, size_t errlen
         set_err(err, errlen, "解析配置文件失败：json: cannot unmarshal into UserConfig");
         rc = -1;
     } else {
-        static const char *allowed[] = {"apps", "socks5", "domains", "relay_port", "theme", "target_ips", "target_ports"};
+        static const char *allowed[] = {"apps", "socks5", "domains", "relay_port", "theme", "allow_unknown_direct", "target_ips", "target_ports"};
         for (size_t i = 0; i < root->plen && rc == 0; i++) {
             bool known = false;
             for (size_t k = 0; k < sizeof(allowed) / sizeof(allowed[0]); k++)
@@ -236,6 +232,12 @@ int load_user_config(const char *path, UserConfig *out, char *err, size_t errlen
                 }
             }
         }
+        if (rc == 0 && (v = json_obj_get_fold(root, "allow_unknown_direct")) != NULL) {
+            if (v->type != J_BOOL) {
+                set_err(err, errlen, "allow_unknown_direct must be a boolean");
+                rc = -1;
+            } else cfg.allow_unknown_direct = v->boolean;
+        }
         if (rc == 0 && (v = json_obj_get_fold(root, "theme")) != NULL) {
             if (v->type == J_STRING) {
                 if (strcmp(v->string, "dark") == 0) cfg.dark_theme = true;
@@ -249,20 +251,22 @@ int load_user_config(const char *path, UserConfig *out, char *err, size_t errlen
         if (rc == 0) {
             const JsonVal *ips = json_obj_get_fold(root, "target_ips");
             const JsonVal *ports = json_obj_get_fold(root, "target_ports");
-            StrList tmp1, tmp2;
+            StrList tmp1 = {0}, tmp2 = {0};
             bool has1 = false, has2 = false;
             if (ips && ips->type != J_NULL) {
                 if (json_str_list(ips, &tmp1, detail, sizeof(detail)) != 0) {
                     set_err(err, errlen, "解析配置文件失败：%s", detail);
                     rc = -1;
-                } else { has1 = tmp1.len > 0; sl_free(&tmp1); }
+                } else { has1 = tmp1.len > 0; }
             }
             if (rc == 0 && ports && ports->type != J_NULL) {
                 if (json_str_list(ports, &tmp2, detail, sizeof(detail)) != 0) {
                     set_err(err, errlen, "解析配置文件失败：%s", detail);
                     rc = -1;
-                } else { has2 = tmp2.len > 0; sl_free(&tmp2); }
+                } else { has2 = tmp2.len > 0; }
             }
+            sl_free(&tmp1);
+            sl_free(&tmp2);
             legacy = has1 || has2;
         }
     }
@@ -341,6 +345,7 @@ int save_user_config(const char *path, const UserConfig *cfg_in, char *err, size
     if (cfg.relay_port != 0) {
         sb_printf(&b, ",\n  \"relay_port\": %lld", cfg.relay_port);
     }
+    if (cfg.allow_unknown_direct) sb_puts(&b, ",\n  \"allow_unknown_direct\": true");
     if (cfg.dark_theme) {
         sb_puts(&b, ",\n  \"theme\": \"dark\"");
     }
@@ -352,7 +357,7 @@ int save_user_config(const char *path, const UserConfig *cfg_in, char *err, size
     char *slash = NULL;
     for (char *p = dir; *p; p++) if (*p == '\\') slash = p;
     const char *dirpart = ".";
-    char *tmp_path = NULL;
+    WCHAR *tmp_path = NULL;
     if (slash) {
         *slash = 0;
         dirpart = dir;
@@ -360,26 +365,29 @@ int save_user_config(const char *path, const UserConfig *cfg_in, char *err, size
     for (int attempt = 0; attempt < 100; attempt++) {
         DWORD rnd = (DWORD)(GetTickCount64() & 0xFFFFFFFFu) ^ (DWORD)(GetCurrentProcessId() * 2654435761u) ^ (DWORD)rand();
         char *candidate = xasprintf("%s\\.config-%08lx.tmp", dirpart, (unsigned long)rnd);
-        HANDLE hf = CreateFileA(candidate, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        WCHAR *tmp = utf8_to_wide(candidate);
+        free(candidate);
+        HANDLE hf = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
         if (hf != INVALID_HANDLE_VALUE) {
             DWORD written = 0;
             BOOL ok = WriteFile(hf, text, (DWORD)strlen(text), &written, NULL) && written == strlen(text);
             BOOL flushed = ok && FlushFileBuffers(hf);
             BOOL closed = CloseHandle(hf);
             if (ok && flushed && closed) {
-                tmp_path = candidate;
+                tmp_path = tmp;
                 break;
             }
-            DeleteFileA(candidate);
-            free(candidate);
+            DeleteFileW(tmp);
+            free(tmp);
             set_err(err, errlen, "encode configuration: %s", "write failed");
             free(text);
             free(dir);
             return -1;
         }
-        free(candidate);
-        if (GetLastError() != ERROR_FILE_EXISTS) {
-            set_err_win32(err, errlen, "create temporary configuration: ", GetLastError());
+        DWORD gle = GetLastError();
+        free(tmp);
+        if (gle != ERROR_FILE_EXISTS) {
+            set_err_win32(err, errlen, "create temporary configuration: ", gle);
             free(text);
             free(dir);
             return -1;
@@ -391,73 +399,15 @@ int save_user_config(const char *path, const UserConfig *cfg_in, char *err, size
         free(text);
         return -1;
     }
-    /* wide path for MoveFileEx (source + dest) */
-    WCHAR *src_w = utf8_to_wide(tmp_path);
-    WCHAR *dst_w = utf8_to_wide(path);
-    BOOL ok = MoveFileExW(src_w, dst_w, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-    free(src_w);
-    free(dst_w);
-    free(tmp_path);
-    free(text);
+    WCHAR *dst = utf8_to_wide(path);
+    BOOL ok = MoveFileExW(tmp_path, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
     if (!ok) {
         set_err_win32(err, errlen, "replace configuration: ", GetLastError());
-        return -1;
+        DeleteFileW(tmp_path);
     }
-    return 0;
-}
-
-/* ---- engine config validation (divert.New dry-run, no driver opened) ---- */
-static int build_engine(UserConfig *clean, DivertConfig *engine, bool for_handler,
-                          char *err, size_t errlen) {
-    /* validateUserConfig already applied by callers via engine_config wrapper */
-    divert_config_init(engine);
-    sl_copy_into(&engine->apps, &clean->apps);
-    engine->socks5 = xstrdup(for_handler ? "" : clean->socks5);
-    engine->relay_port = (uint16_t)(clean->relay_port >= 0 && clean->relay_port <= 65535 ? clean->relay_port : 0);
-    engine->connect_timeout_seconds = 0;
-    engine->max_connections = 0;
-    /* Go buildEngineConfig validates with divert.New(engine, {}) (no handler,
-     * socks5 present) then handlerEngineConfig clears SOCKS5. Replicate that
-     * validation here via divert_new dry-run with the *original* socks5. */
-    DivertConfig probe;
-    divert_config_copy(&probe, engine);
-    if (!for_handler) {
-        /* probe == engine */
-    } else {
-        free(probe.socks5);
-        probe.socks5 = xstrdup(clean->socks5);
-    }
-    DivertOptions opts;
-    memset(&opts, 0, sizeof(opts));
-    DivertProxy *px = divert_new(&probe, &opts, err, errlen);
-    divert_config_free(&probe);
-    if (!px) {
-        divert_config_free(engine);
-        return -1;
-    }
-    divert_free(px);
-    return 0;
-}
-
-int engine_config(const UserConfig *in, UserConfig *out_clean, DivertConfig *out_engine, char *err, size_t errlen) {
-    UserConfig clean;
-    user_config_copy(&clean, in);
-    if (validate_user_config(&clean, err, errlen) != 0) {
-        user_config_free(&clean);
-        return -1;
-    }
-    if (build_engine(&clean, out_engine, false, err, errlen) != 0) {
-        user_config_free(&clean);
-        return -1;
-    }
-    *out_clean = clean;
-    return 0;
-}
-
-int handler_engine_config(const UserConfig *in, UserConfig *out_clean, DivertConfig *out_engine, char *err, size_t errlen) {
-    /* engineConfig first (validates SOCKS5 too), then clear SOCKS5 */
-    if (engine_config(in, out_clean, out_engine, err, errlen) != 0) return -1;
-    free(out_engine->socks5);
-    out_engine->socks5 = xstrdup("");
+    free(dst);
+    free(tmp_path);
+    free(text);
+    if (!ok) return -1;
     return 0;
 }

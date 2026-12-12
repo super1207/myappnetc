@@ -58,7 +58,6 @@ static void append_log_locked(Manager *m, const char *message) {
 
 Manager *manager_new(const char *config_path, char *err, size_t errlen) {
     UserConfig cfg;
-    user_config_init(&cfg);
     if (load_user_config(config_path, &cfg, err, errlen) != 0) {
         user_config_free(&cfg);
         return NULL;
@@ -122,60 +121,11 @@ int manager_save(Manager *m, const UserConfig *cfg_in, char *err, size_t errlen)
     return 0;
 }
 
-/* ---- engine log translation ---- */
-static char *format_missing(StrBuf *b, char kind) {
-    sb_printf(b, "%%!%c(MISSING)", kind);
-    return NULL;
-}
-
-char *translate_engine_log(const char *format, const char *a1, const char *a2,
-                           const char *a3, const char *a4, const char *a5) {
-    const char *args[5] = {a1, a2, a3, a4, a5};
-    if (strcmp(format, "ready: apps=%v targets=%v SOCKS5=%s TCP relay=%d (IPv4 + IPv6)") == 0) {
-        if (a1 && a2 && a3 && a4)
-            return xasprintf("转发引擎已就绪：应用 %s；目标 %s；SOCKS5 %s；TCP 中继端口 %s（IPv4/IPv6）。", a1, a2, a3, a4);
-    } else if (strcmp(format, "proxy domain=%s -> %s") == 0) {
-        if (a1 && a2)
-            return xasprintf("代理连接（default）：%s (%s)", a2, a1);
-    } else if (strcmp(format, "direct domain=%s -> %s") == 0) {
-        if (a1 && a2)
-            return xasprintf("识别域名（直连）：%s → %s", a1, a2);
-    } else if (strcmp(format, "closed %s: %v") == 0) {
-        if (a1 && a2)
-            return xasprintf("连接已关闭：%s；原因：%s", a1, a2);
-    } else if (strcmp(format, "new connections bypassed: owner=%d queue=%d timeout=%d mapping=%d cache_exhausted=%d") == 0) {
-        if (a1 && a2 && a3 && a4 && a5)
-            return xasprintf("部分新连接未能转发（进程识别失败 %s，队列繁忙 %s，超时 %s，映射失败 %s，缓存已满 %s）；请检查日志并确认目标应用。",
-                             a1, a2, a3, a4, a5);
-    }
-    /* fallback: Go fmt.Sprintf with %v/%s/%d substitutions */
-    StrBuf b; sb_init(&b);
-    int argi = 0;
-    for (const char *p = format; *p; p++) {
-        if (*p == '%' && (p[1] == 'v' || p[1] == 's' || p[1] == 'd')) {
-            char kind = p[1];
-            if (argi < 5 && args[argi]) sb_puts(&b, args[argi]);
-            else format_missing(&b, kind);
-            argi++;
-            p++;
-        } else if (*p == '%' && p[1] == '%') {
-            sb_putc(&b, '%');
-            p++;
-        } else {
-            sb_putc(&b, *p);
-        }
-    }
-    return sb_finish(&b);
-}
-
-static void manager_engine_log(void *ctx, const char *format, const char *a1, const char *a2,
-                               const char *a3, const char *a4, const char *a5) {
-    Manager *m = (Manager *)ctx;
-    char *line = translate_engine_log(format, a1, a2, a3, a4, a5);
+static void manager_engine_log(void *ctx, const char *line) {
+    Manager *m = ctx;
     EnterCriticalSection(&m->mu);
     append_log_locked(m, line);
     LeaveCriticalSection(&m->mu);
-    free(line);
 }
 
 /* ---- session threads ---- */
@@ -296,10 +246,14 @@ int manager_start(Manager *m, const UserConfig *cfg_in, char *err, size_t errlen
     manager_reap_finished(m);
     UserConfig cleaned;
     DivertConfig engine;
-    memset(&engine, 0, sizeof(engine));
-    divert_config_init(&engine);
-    if (handler_engine_config(cfg_in, &cleaned, &engine, err, errlen) != 0)
+    user_config_copy(&cleaned, cfg_in);
+    if (validate_user_config(&cleaned, err, errlen)) {
+        user_config_free(&cleaned);
         return -1;
+    }
+    divert_config_init(&engine);
+    sl_copy_into(&engine.apps, &cleaned.apps);
+    engine.relay_port = (uint16_t)cleaned.relay_port;
     DomainMatcher matcher;
     memset(&matcher, 0, sizeof(matcher));
     sl_init(&matcher.exact);
@@ -311,7 +265,9 @@ int manager_start(Manager *m, const UserConfig *cfg_in, char *err, size_t errlen
     }
     if (engine.relay_port == 0) {
         uint16_t port = 0;
-        if (find_free_relay_port(&port, err, errlen) != 0) {
+        AddrPort proxy_addr;
+        if (!addrport_parse(cleaned.socks5, &proxy_addr) ||
+            find_free_relay_port(proxy_addr.port, &port, err, errlen) != 0) {
             domain_matcher_free(&matcher);
             divert_config_free(&engine);
             user_config_free(&cleaned);
@@ -320,6 +276,7 @@ int manager_start(Manager *m, const UserConfig *cfg_in, char *err, size_t errlen
         engine.relay_port = port;
     }
     Forwarder *handler = forwarder_new(cleaned.socks5, &matcher, 10 * 1000);
+    handler->allow_unknown_direct = cleaned.allow_unknown_direct;
     forwarder_set_logger(handler, manager_engine_log, m);
     domain_matcher_free(&matcher);
     char *runtime_dir = NULL;
@@ -331,6 +288,7 @@ int manager_start(Manager *m, const UserConfig *cfg_in, char *err, size_t errlen
     }
     DivertOptions opts;
     memset(&opts, 0, sizeof(opts));
+    opts.allow_unknown_direct = cleaned.allow_unknown_direct;
     opts.dll_dir = runtime_dir;
     opts.handler = forwarder_handle;
     opts.handler_ctx = handler;
@@ -369,31 +327,46 @@ int manager_start(Manager *m, const UserConfig *cfg_in, char *err, size_t errlen
     session->forwarder = handler;
     session->runtime_dir = runtime_dir;
     session->done_event = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!session->done_event) goto start_failed;
     session->owns_driver = !windivert_service_present();
+    SessionArg *ready = xmalloc(sizeof(*ready));
+    ready->mgr = m;
+    ready->session = session;
+    session->ready_thread = CreateThread(NULL, 0, session_ready_thread, ready, 0, NULL);
+    if (!session->ready_thread) {
+        free(ready);
+        goto start_failed;
+    }
+    SessionArg *run = xmalloc(sizeof(*run));
+    run->mgr = m;
+    run->session = session;
+    session->thread = CreateThread(NULL, 0, session_run_thread, run, 0, NULL);
+    if (!session->thread) {
+        free(run);
+        goto start_failed;
+    }
+    /* Both callbacks acquire mu before observing the published session. */
     m->running = session;
     user_config_free(&m->config);
-    UserConfig stored;
-    user_config_copy(&stored, &cleaned);
-    m->config = stored;
+    m->config = cleaned;
     m->status = MGR_STARTING;
     free(m->last_error);
     m->last_error = xstrdup("");
     {
-        char *line = xasprintf("正在启动 WinDivert TCP 转发（本地中继端口 %u）。", resolved_port);
+        char *line = xasprintf("正在启动 WinDivert TCP 转发（中继端口 %u，SOCKS5 %s）。", resolved_port, cleaned.socks5);
         append_log_locked(m, line);
         free(line);
     }
     LeaveCriticalSection(&m->mu);
-    user_config_free(&cleaned);
-
-    SessionArg *arg = xmalloc(sizeof(*arg));
-    SessionArg *arg2 = xmalloc(sizeof(*arg2));
-    arg->mgr = m; arg->session = session;
-    arg2->mgr = m; arg2->session = session;
-    session->thread = CreateThread(NULL, 0, session_run_thread, arg, 0, NULL);
-    session->ready_thread = CreateThread(NULL, 0, session_ready_thread, arg2, 0, NULL);
-    /* each thread frees its own arg block on exit */
     return 0;
+
+start_failed:
+    set_err_win32(err, errlen, "start proxy session: ", GetLastError());
+    if (session->done_event) SetEvent(session->done_event);
+    LeaveCriticalSection(&m->mu);
+    session_free(session);
+    user_config_free(&cleaned);
+    return -1;
 }
 
 bool manager_stop(Manager *m) {

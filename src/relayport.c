@@ -78,7 +78,7 @@ static int try_bind_port(int family, uint16_t port, uint16_t *actual_port, char 
     return 0;
 }
 
-int find_free_relay_port(uint16_t *out, char *err, size_t errlen) {
+int find_free_relay_port(uint16_t excluded, uint16_t *out, char *err, size_t errlen) {
     sock_init_once();
     for (int attempt = 0; attempt < 20; attempt++) {
         uint16_t port = 0;
@@ -87,6 +87,7 @@ int find_free_relay_port(uint16_t *out, char *err, size_t errlen) {
             set_err(err, errlen, "查找空闲中继端口：%s", ebuf);
             return -1;
         }
+        if (!port || port == excluded) continue;
         uint16_t dummy = 0;
         if (try_bind_port(AF_INET6, port, &dummy, ebuf, sizeof(ebuf)) != 0) continue;
         *out = port;

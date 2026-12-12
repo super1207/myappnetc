@@ -11,6 +11,18 @@
 
 const char *divert_proxy_select_route(void *ctx, const char *path, const AddrPort *remote);
 
+#define SETUP_WORKERS 16
+#define RELAY_WORKERS 4
+
+typedef struct Relay Relay;
+typedef struct {
+    HANDLE incoming;
+    HANDLE thread;
+    Relay **items;
+    WSAPOLLFD *fds;
+    size_t count, capacity;
+} RelayWorker;
+
 typedef struct {
     DivertProxy *proxy;
     DivertDriver *driver;
@@ -22,17 +34,25 @@ typedef struct {
     CRITICAL_SECTION fail_mu;
     char fail_err[1024];
     bool has_fail;
-    /* handler waitgroup */
-    CRITICAL_SECTION wg_mu;
-    CONDITION_VARIABLE wg_cond;
-    LONG handlers_alive;
+    HANDLE setup;
+    HANDLE setup_threads[SETUP_WORKERS];
+    RelayWorker relays[RELAY_WORKERS];
+    volatile LONG next_relay;
 } RunCtx;
 
 typedef struct {
+    char *data;
+    int offset, size;
+    bool done;
+} Pipe;
+
+struct Relay {
     RunCtx *run;
     SOCKET conn;
     DivertFlow *flow;
-} HandlerJob;
+    DivertStream stream;
+    Pipe pipes[2];
+};
 
 static void run_fail(RunCtx *rc, const char *err) {
     EnterCriticalSection(&rc->fail_mu);
@@ -44,47 +64,196 @@ static void run_fail(RunCtx *rc, const char *err) {
     LeaveCriticalSection(&rc->fail_mu);
 }
 
-static void wg_add(RunCtx *rc) {
-    EnterCriticalSection(&rc->wg_mu);
-    rc->handlers_alive++;
-    LeaveCriticalSection(&rc->wg_mu);
-}
-static void wg_done(RunCtx *rc) {
-    EnterCriticalSection(&rc->wg_mu);
-    rc->handlers_alive--;
-    if (rc->handlers_alive == 0) WakeAllConditionVariable(&rc->wg_cond);
-    LeaveCriticalSection(&rc->wg_mu);
-}
-static void wg_wait(RunCtx *rc) {
-    EnterCriticalSection(&rc->wg_mu);
-    while (rc->handlers_alive > 0)
-        SleepConditionVariableCS(&rc->wg_cond, &rc->wg_mu, INFINITE);
-    LeaveCriticalSection(&rc->wg_mu);
-}
-
 static int owner_fn(void *ctx, const DivertTuple *key, char **route_out,
                     char *err, size_t errlen) {
     RunCtx *rc = (RunCtx *)ctx;
     return divert_matcher_matches(rc->matcher, key, route_out, err, errlen);
 }
 
-static DWORD WINAPI handler_thread(LPVOID arg) {
-    HandlerJob *job = (HandlerJob *)arg;
-    RunCtx *rc = job->run;
-    DivertTuple orig = divert_flow_original(job->flow);
-    const char *route = divert_flow_route(job->flow);
-    char route_copy[256];
-    snprintf(route_copy, sizeof(route_copy), "%s", route);
-    char err[1024];
-    err[0] = 0;
-    int hrc = divert_handle_route(rc->proxy, rc->relay_cancel, job->conn,
-                                  &orig.remote, route_copy, err, sizeof(err));
-    if (hrc != 0 && WaitForSingleObject(rc->relay_cancel, 0) != WAIT_OBJECT_0)
-        divert_log_closed(rc->proxy, &orig.remote, err);
-    divert_flow_release(rc->table, job->flow);
-    wg_done(rc);
-    free(job);
+static void relay_close(Relay *r, const char *error) {
+    if (error) {
+        if (*error && WaitForSingleObject(r->run->relay_cancel, 0) != WAIT_OBJECT_0) {
+            DivertTuple key = divert_flow_original(r->flow);
+            divert_log_closed(r->run->proxy, &key.remote, r->stream.host, error);
+        }
+        reset_tcp(r->conn);
+        reset_tcp(r->stream.upstream);
+    } else {
+        closesocket(r->conn);
+        closesocket(r->stream.upstream);
+    }
+    free(r->stream.host);
+    free(r->stream.prefix);
+    for (int i = 0; i < 2; i++) free(r->pipes[i].data);
+    divert_flow_release(r->run->table, r->flow);
+    free(r);
+}
+
+/* Completion ports carry ownership, not socket I/O. A null key ends a
+ * queue after all producers have stopped and all prior work was consumed. */
+static bool enqueue(HANDLE queue, Relay *r) {
+    return PostQueuedCompletionStatus(queue, 0, (ULONG_PTR)r, NULL) != FALSE;
+}
+static bool dequeue(HANDLE queue, DWORD wait, Relay **out) {
+    DWORD n;
+    ULONG_PTR key;
+    OVERLAPPED *ov;
+    if (!GetQueuedCompletionStatus(queue, &n, &key, &ov, wait)) return false;
+    *out = (Relay *)key;
+    return true;
+}
+
+static DWORD WINAPI setup_thread(LPVOID arg) {
+    RunCtx *rc = arg;
+    Relay *r;
+    while (dequeue(rc->setup, INFINITE, &r) && r) {
+        if (WaitForSingleObject(rc->relay_cancel, 0) == WAIT_OBJECT_0) {
+            relay_close(r, "");
+            continue;
+        }
+        DivertTuple orig = divert_flow_original(r->flow);
+        char err[1024] = {0};
+        if (divert_handle_route(rc->proxy, rc->relay_cancel, r->conn, &orig.remote,
+                                divert_flow_route(r->flow), &r->stream, err, sizeof(err))) {
+            relay_close(r, err);
+            continue;
+        }
+        u_long mode = 1;
+        if (ioctlsocket(r->conn, FIONBIO, &mode) || ioctlsocket(r->stream.upstream, FIONBIO, &mode)) {
+            sock_format_error(err, sizeof(err), WSAGetLastError());
+            relay_close(r, err);
+            continue;
+        }
+        r->pipes[0].data = (char *)r->stream.prefix;
+        r->pipes[0].size = (int)r->stream.len;
+        r->stream.prefix = NULL;
+        unsigned idx = (unsigned)InterlockedIncrement(&rc->next_relay) % RELAY_WORKERS;
+        if (!enqueue(rc->relays[idx].incoming, r)) relay_close(r, "中继队列不可用");
+    }
     return 0;
+}
+
+/* One outstanding buffer per direction supplies backpressure. Release it
+ * when drained, so idle sockets do not retain their peak memory usage. */
+static int pump(Pipe *p, WSAPOLLFD *src, WSAPOLLFD *dst) {
+    if (p->done) return 0;
+    if (p->size) {
+        if (!(dst->revents & (POLLWRNORM | POLLHUP))) return 0;
+        int n = send(dst->fd, p->data + p->offset, p->size, 0);
+        if (n == SOCKET_ERROR) return WSAGetLastError();
+        if (!n) return WSAECONNRESET;
+        p->offset += n;
+        p->size -= n;
+        if (!p->size) {
+            free(p->data);
+            p->data = NULL;
+            p->offset = 0;
+        }
+    } else if (src->revents & (POLLRDNORM | POLLHUP)) {
+        char buf[16384];
+        int n = recv(src->fd, buf, sizeof(buf), 0);
+        if (n == SOCKET_ERROR) return WSAGetLastError();
+        if (!n) {
+            if (shutdown(dst->fd, SD_SEND)) return WSAGetLastError();
+            p->done = true;
+        } else {
+            p->data = xmalloc((size_t)n);
+            memcpy(p->data, buf, (size_t)n);
+            p->size = n;
+        }
+    }
+    return 0;
+}
+
+static DWORD WINAPI relay_thread(LPVOID arg) {
+    RelayWorker *w = arg;
+    for (;;) {
+        Relay *r;
+        while (dequeue(w->incoming, w->count ? 0 : INFINITE, &r)) {
+            if (!r) {
+                while (w->count) relay_close(w->items[--w->count], "");
+                return 0;
+            }
+            if (w->count == w->capacity) {
+                w->capacity = w->capacity ? w->capacity * 2 : 64;
+                w->items = xrealloc(w->items, w->capacity * sizeof(*w->items));
+                w->fds = xrealloc(w->fds, 2 * w->capacity * sizeof(*w->fds));
+            }
+            w->items[w->count++] = r;
+        }
+        if (!w->count) continue;
+        for (size_t i = 0; i < w->count; i++) {
+            r = w->items[i];
+            WSAPOLLFD *pair = w->fds + 2 * i;
+            memset(pair, 0, 2 * sizeof(*pair));
+            pair[0].fd = r->conn;
+            pair[1].fd = r->stream.upstream;
+            for (int j = 0; j < 2; j++) {
+                Pipe *p = &r->pipes[j];
+                if (p->done) continue;
+                if (p->size) pair[1-j].events |= POLLWRNORM;
+                else pair[j].events |= POLLRDNORM;
+            }
+        }
+        int ready = WSAPoll(w->fds, (ULONG)(2 * w->count), 15);
+        if (!ready) continue;
+        int poll_error = ready == SOCKET_ERROR ? WSAGetLastError() : 0;
+        for (size_t i = w->count; i-- > 0;) {
+            WSAPOLLFD *pair = w->fds + 2 * i;
+            int events = pair[0].revents | pair[1].revents;
+            if (!events && !poll_error) continue;
+            r = w->items[i];
+            int code = poll_error;
+            if (events & (POLLERR | POLLNVAL)) code = WSAECONNRESET;
+            for (int j = 0; !code && j < 2; j++) {
+                code = pump(&r->pipes[j], &pair[j], &pair[1-j]);
+                if (code == WSAEWOULDBLOCK) code = 0;
+            }
+            if (!code && !(r->pipes[0].done && r->pipes[1].done)) continue;
+            char err[512];
+            if (code) sock_format_error(err, sizeof(err), code);
+            relay_close(r, code ? err : NULL);
+            w->items[i] = w->items[--w->count];
+        }
+    }
+}
+
+static bool start_workers(RunCtx *rc) {
+    rc->setup = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, SETUP_WORKERS);
+    if (!rc->setup) return false;
+    for (int i = 0; i < RELAY_WORKERS; i++) {
+        RelayWorker *w = &rc->relays[i];
+        w->incoming = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+        if (!w->incoming) return false;
+        w->thread = CreateThread(NULL, 0, relay_thread, w, 0, NULL);
+        if (!w->thread) return false;
+    }
+    for (int i = 0; i < SETUP_WORKERS; i++) {
+        rc->setup_threads[i] = CreateThread(NULL, 0, setup_thread, rc, 0, NULL);
+        if (!rc->setup_threads[i]) return false;
+    }
+    return true;
+}
+static void stop_workers(RunCtx *rc) {
+    for (int i = 0; i < SETUP_WORKERS; i++)
+        if (rc->setup_threads[i]) enqueue(rc->setup, NULL);
+    for (int i = 0; i < SETUP_WORKERS; i++) {
+        if (!rc->setup_threads[i]) continue;
+        WaitForSingleObject(rc->setup_threads[i], INFINITE);
+        CloseHandle(rc->setup_threads[i]);
+    }
+    if (rc->setup) CloseHandle(rc->setup);
+    for (int i = 0; i < RELAY_WORKERS; i++) {
+        RelayWorker *w = &rc->relays[i];
+        if (w->thread) {
+            enqueue(w->incoming, NULL);
+            WaitForSingleObject(w->thread, INFINITE);
+            CloseHandle(w->thread);
+        }
+        if (w->incoming) CloseHandle(w->incoming);
+        free(w->items);
+        free(w->fds);
+    }
 }
 
 typedef struct {
@@ -112,8 +281,11 @@ static DWORD WINAPI accept_thread(LPVOID arg) {
         {
             struct sockaddr_storage la, ra;
             int ll = sizeof(la), rl = sizeof(ra);
-            getpeername(conn, (struct sockaddr *)&ra, &rl);
-            getsockname(conn, (struct sockaddr *)&la, &ll);
+            if (getpeername(conn, (struct sockaddr *)&ra, &rl) != 0 ||
+                getsockname(conn, (struct sockaddr *)&la, &ll) != 0) {
+                divert_reset_tcp(conn);
+                continue;
+            }
             memset(&local, 0, sizeof(local));
             memset(&remote, 0, sizeof(remote));
             if (la.ss_family == AF_INET) {
@@ -140,21 +312,12 @@ static DWORD WINAPI accept_thread(LPVOID arg) {
             divert_reset_tcp(conn);
             continue;
         }
-        HandlerJob *hj = xmalloc(sizeof(*hj));
-        hj->run = rc;
-        hj->conn = conn;
-        hj->flow = f;
-        wg_add(rc);
-        HANDLE th = CreateThread(NULL, 0, handler_thread, hj, 0, NULL);
-        if (!th) {
-            /* spawn failure: release and reset */
-            wg_done(rc);
-            divert_reset_tcp(conn);
-            divert_flow_release(rc->table, f);
-            free(hj);
-            continue;
-        }
-        CloseHandle(th);
+        Relay *r = xcalloc(1, sizeof(*r));
+        r->run = rc;
+        r->conn = conn;
+        r->flow = f;
+        r->stream.upstream = INVALID_SOCKET;
+        if (!enqueue(rc->setup, r)) relay_close(r, "连接队列不可用");
     }
 }
 
@@ -205,9 +368,6 @@ static DWORD WINAPI janitor_thread(LPVOID arg) {
         next_maintenance = now + 1000;
         uint64_t counts[5];
         divert_router_take_fallbacks(rc->router, counts);
-        bool any = false;
-        for (int i = 0; i < 5; i++) if (counts[i]) any = true;
-        if (any) divert_log_bypassed(rc->proxy, counts);
         divert_flow_expire(rc->table, now);
     }
 }
@@ -267,10 +427,13 @@ int divert_run_internal(DivertProxy *p, char *err, size_t errlen) {
     memset(&rc, 0, sizeof(rc));
     rc.proxy = p;
     rc.fail_event = CreateEventA(NULL, TRUE, FALSE, NULL);
-    rc.relay_cancel = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (rc.fail_event) rc.relay_cancel = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!rc.relay_cancel) {
+        set_err_win32(err, errlen, "create engine event: ", GetLastError());
+        if (rc.fail_event) CloseHandle(rc.fail_event);
+        return -1;
+    }
     InitializeCriticalSection(&rc.fail_mu);
-    InitializeCriticalSection(&rc.wg_mu);
-    InitializeConditionVariable(&rc.wg_cond);
     SOCKET listeners[2];
     listeners[0] = INVALID_SOCKET;
     listeners[1] = INVALID_SOCKET;
@@ -300,21 +463,28 @@ int divert_run_internal(DivertProxy *p, char *err, size_t errlen) {
     }
     rc.table = divert_flow_table_new(p->relay_port, p->max_connections);
     rc.matcher = divert_matcher_new(divert_proxy_select_route, p);
-    rc.router = divert_router_new(&p->target_set, rc.table, owner_fn, &rc, inject_adapter, &rc);
+    rc.router = divert_router_new(&p->target_set, rc.table, owner_fn, &rc, inject_adapter, &rc, p->allow_unknown_direct);
     HANDLE accepts[2] = {NULL, NULL};
+    HANDLE workers[4] = {NULL};
+    HANDLE recv_th = NULL, janitor_th = NULL;
     AcceptJob ajobs[2];
+    if (!start_workers(&rc)) goto spawn_failed;
     for (int i = 0; i < 2; i++) {
         ajobs[i].run = &rc;
         ajobs[i].listener = listeners[i];
         accepts[i] = CreateThread(NULL, 0, accept_thread, &ajobs[i], 0, NULL);
+        if (!accepts[i]) goto spawn_failed;
     }
-    HANDLE workers[4] = {NULL, NULL, NULL, NULL};
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 4; i++) {
         workers[i] = CreateThread(NULL, 0, worker_thread, &rc, 0, NULL);
+        if (!workers[i]) goto spawn_failed;
+    }
     RecvJob rjob;
     rjob.run = &rc;
-    HANDLE recv_th = CreateThread(NULL, 0, recv_thread, &rjob, 0, NULL);
-    HANDLE janitor_th = CreateThread(NULL, 0, janitor_thread, &rc, 0, NULL);
+    recv_th = CreateThread(NULL, 0, recv_thread, &rjob, 0, NULL);
+    if (!recv_th) goto spawn_failed;
+    janitor_th = CreateThread(NULL, 0, janitor_thread, &rc, 0, NULL);
+    if (!janitor_th) goto spawn_failed;
     SetEvent(p->ready_event);
     divert_log_ready(p);
     /* wait for cancel or fatal failure */
@@ -322,6 +492,11 @@ int divert_run_internal(DivertProxy *p, char *err, size_t errlen) {
         HANDLE waits[2] = {p->cancel_event, rc.fail_event};
         WaitForMultipleObjects(2, waits, FALSE, INFINITE);
     }
+    goto stop;
+spawn_failed:
+    set_err_win32(lerr, sizeof(lerr), "create engine thread: ", GetLastError());
+    run_fail(&rc, lerr);
+stop:
     SetEvent(rc.relay_cancel);
     divert_router_stop(rc.router);
     divert_flow_stop(rc.table);
@@ -329,7 +504,7 @@ int divert_run_internal(DivertProxy *p, char *err, size_t errlen) {
     closesocket(listeners[1]);
     for (int i = 0; i < 2; i++)
         if (accepts[i]) { WaitForSingleObject(accepts[i], INFINITE); CloseHandle(accepts[i]); }
-    wg_wait(&rc);
+    stop_workers(&rc);
     /* Keep interception/NAT maps alive 200 ms while socket resets leave the stack. */
     Sleep(200);
     /* stopReceive; a failed shutdown must still unblock WinDivertRecv (Go
@@ -368,7 +543,6 @@ int divert_run_internal(DivertProxy *p, char *err, size_t errlen) {
         if (rc_fail) set_err(err, errlen, "%s", rc.fail_err);
         LeaveCriticalSection(&rc.fail_mu);
         DeleteCriticalSection(&rc.fail_mu);
-        DeleteCriticalSection(&rc.wg_mu);
         CloseHandle(rc.fail_event);
         CloseHandle(rc.relay_cancel);
         return rc_fail;
@@ -376,7 +550,6 @@ int divert_run_internal(DivertProxy *p, char *err, size_t errlen) {
 
 cleanup_no_run:
     DeleteCriticalSection(&rc.fail_mu);
-    DeleteCriticalSection(&rc.wg_mu);
     CloseHandle(rc.fail_event);
     CloseHandle(rc.relay_cancel);
     return -1;

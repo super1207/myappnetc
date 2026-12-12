@@ -1,6 +1,7 @@
 #include "divert_owner.h"
 #include <string.h>
 #include <stdio.h>
+#include <iphlpapi.h>
 
 /* ---- findOwner (pure) ---- */
 static uint16_t be16(const uint8_t *p) { return (uint16_t)((p[0] << 8) | p[1]); }
@@ -21,11 +22,11 @@ int divert_find_owner(const uint8_t *table, size_t len, int row_size,
         const uint8_t *row = table + 4 + (size_t)i * (size_t)row_size;
         int la = 4, ra = 12, lp = 8, rp = 16, pid_off = 20, width = 4;
         if (row_size == 56) { la = 0; ra = 24; lp = 20; rp = 44; pid_off = 52; width = 16; }
+        if (be16(row + lp) != key->local.port || be16(row + rp) != key->remote.port) continue;
         IpAddr l, r;
         if (width == 4) { l = ip_from_v4(row + la); r = ip_from_v4(row + ra); }
         else { l = ip_from_v6(row + la); r = ip_from_v6(row + ra); }
-        if (ip_equal(&l, &key->local.addr) && ip_equal(&r, &key->remote.addr) &&
-            be16(row + lp) == key->local.port && be16(row + rp) == key->remote.port) {
+        if (ip_equal(&l, &key->local.addr) && ip_equal(&r, &key->remote.addr)) {
             uint32_t owner = le32(row + pid_off);
             if (owner != 0) { *pid_out = owner; return 0; }
         }
@@ -38,44 +39,50 @@ int divert_find_owner(const uint8_t *table, size_t len, int row_size,
 }
 
 /* ---- connectionOwner via GetExtendedTcpTable ---- */
-typedef DWORD(WINAPI *PFN_GetExtendedTcpTable)(void *, DWORD *, BOOL, ULONG, int, ULONG);
+/* Reuse storage and coalesce overlapping requests per address family.
+ * A snapshot can serve only lookups that arrived before its query began:
+ * a later SYN may be a different owner reusing the same tuple. */
+typedef struct {
+    CRITICAL_SECTION mu;
+    volatile LONG generation;
+    uint8_t *bytes;
+    DWORD capacity, length;
+} OwnerTable;
 
-/* AF_INET=2, AF_INET6=23, TCP_TABLE_OWNER_PID_ALL=5 */
-static int connection_owner(const DivertTuple *key, uint32_t *pid_out, char *err, size_t errlen) {
-    static PFN_GetExtendedTcpTable get_table = NULL;
-    if (!get_table) {
-        HMODULE lib = LoadLibraryA("iphlpapi.dll");
-        if (!lib) { set_err_win32(err, errlen, "", GetLastError()); return -1; }
-        get_table = (PFN_GetExtendedTcpTable)(void *)GetProcAddress(lib, "GetExtendedTcpTable");
-        if (!get_table) { set_err(err, errlen, "GetExtendedTcpTable unavailable"); return -1; }
-    }
-    ULONG family = key->local.addr.family == 6 ? 23 : 2;
-    int row_size = key->local.addr.family == 6 ? 56 : 24;
-    DWORD size = 0;
-    DWORD r = get_table(NULL, &size, FALSE, family, 5, 0);
-    if (r != ERROR_INSUFFICIENT_BUFFER && r != 0) {
-        set_err_win32(err, errlen, "", r);
-        return -1;
-    }
-    for (int attempt = 0; attempt < 4; attempt++) {
-        if (size < 4 || size > 64u * 1024 * 1024) {
-            set_err(err, errlen, "invalid TCP owner table size %lu", size);
-            return -1;
+static int connection_owner(OwnerTable *table, const DivertTuple *key, uint32_t *pid_out,
+                            char *err, size_t errlen) {
+    LONG observed = InterlockedCompareExchange(&table->generation, 0, 0);
+    bool v6 = key->local.addr.family == 6;
+    int result = -1;
+    EnterCriticalSection(&table->mu);
+    if (!table->length || observed == table->generation) {
+        InterlockedIncrement(&table->generation);
+        table->length = 0;
+        for (int attempt = 0; attempt < 4; attempt++) {
+            DWORD size = table->capacity;
+            DWORD status = GetExtendedTcpTable(table->bytes, &size, FALSE,
+                v6 ? AF_INET6 : AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
+            if (status == NO_ERROR && size <= table->capacity) {
+                table->length = size;
+                break;
+            }
+            if (status != ERROR_INSUFFICIENT_BUFFER) {
+                set_err_win32(err, errlen, "query TCP owners: ", status);
+                goto done;
+            }
+            if (size < 4 || size > 64u * 1024 * 1024) break;
+            table->capacity = size + 4096;
+            table->bytes = xrealloc(table->bytes, table->capacity);
         }
-        uint8_t *buf = xmalloc(size);
-        r = get_table(buf, &size, FALSE, family, 5, 0);
-        if (r == ERROR_INSUFFICIENT_BUFFER) { free(buf); continue; }
-        if (r != 0) {
-            set_err_win32(err, errlen, "", r);
-            free(buf);
-            return -1;
+        if (!table->length) {
+            set_err(err, errlen, "TCP owner table unavailable");
+            goto done;
         }
-        int rc = divert_find_owner(buf, size, row_size, key, pid_out, err, errlen);
-        free(buf);
-        return rc;
     }
-    set_err(err, errlen, "TCP owner table changed repeatedly");
-    return -1;
+    result = divert_find_owner(table->bytes, table->length, v6 ? 56 : 24, key, pid_out, err, errlen);
+done:
+    LeaveCriticalSection(&table->mu);
+    return result;
 }
 
 /* ---- processMatcher ---- */
@@ -92,6 +99,7 @@ struct DivertProcessMatcher {
     DivertSelectRouteFn select_route;
     void *select_ctx;
     uint32_t self_pid;
+    OwnerTable tables[2];
     CacheEntry cache[256];
     size_t cache_len;
 };
@@ -100,6 +108,7 @@ DivertProcessMatcher *divert_matcher_new(DivertSelectRouteFn select_route, void 
     DivertProcessMatcher *m = xmalloc(sizeof(*m));
     memset(m, 0, sizeof(*m));
     InitializeCriticalSection(&m->mu);
+    for (int i = 0; i < 2; i++) InitializeCriticalSection(&m->tables[i].mu);
     m->select_route = select_route;
     m->select_ctx = select_ctx;
     m->self_pid = GetCurrentProcessId();
@@ -116,6 +125,10 @@ static void cache_drop_all(DivertProcessMatcher *m) {
 void divert_matcher_free(DivertProcessMatcher *m) {
     if (!m) return;
     cache_drop_all(m);
+    for (int i = 0; i < 2; i++) {
+        DeleteCriticalSection(&m->tables[i].mu);
+        free(m->tables[i].bytes);
+    }
     DeleteCriticalSection(&m->mu);
     free(m);
 }
@@ -126,7 +139,8 @@ int divert_matcher_matches(DivertProcessMatcher *m, const DivertTuple *key,
                            char **route_out, char *err, size_t errlen) {
     *route_out = NULL;
     uint32_t pid = 0;
-    if (connection_owner(key, &pid, err, errlen) != 0) return -1;
+    OwnerTable *table = &m->tables[key->local.addr.family == 6 ? 1 : 0];
+    if (connection_owner(table, key, &pid, err, errlen) != 0) return -1;
     if (pid == m->self_pid) {
         *route_out = xstrdup("");
         return 0;

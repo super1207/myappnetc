@@ -34,8 +34,4 @@ void manager_reap_finished(Manager *m); /* call from GUI thread periodically */
 void manager_state(Manager *m, ManagerState *out);
 void manager_state_free(ManagerState *s);
 
-/* Engine-log translation (manager.go translateEngineLog). Args pre-rendered. */
-char *translate_engine_log(const char *format, const char *a1, const char *a2,
-                           const char *a3, const char *a4, const char *a5);
-
 #endif

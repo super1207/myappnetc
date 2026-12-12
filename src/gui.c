@@ -146,6 +146,8 @@ void show_notice(const char *title, const char *message) {
 
 typedef struct {
     Manager *mgr;
+    long long relay_port;
+    bool allow_unknown_direct;
     HWND hwnd;
     /* real controls */
     HWND status_static;
@@ -632,7 +634,8 @@ static void restore_window(Gui *g) {
 
 static void read_config_from_ui(Gui *g, UserConfig *out) {
     user_config_init(out);
-    out->relay_port = 0;
+    out->relay_port = g->relay_port;
+    out->allow_unknown_direct = g->allow_unknown_direct;
     out->dark_theme = g->dark;
     WCHAR *apps_w = get_text_wide(g->apps_edit);
     char *apps_u = wide_to_utf8(apps_w);
@@ -1530,6 +1533,8 @@ int run_desktop(Manager *mgr, char *err, size_t errlen) {
     g.bg_dark = CreateSolidBrush(RGB(0x1E, 0x22, 0x28));
     g.surface_dark = CreateSolidBrush(EDIT_DARK_BACKGROUND);
     g.btn_dark = CreateSolidBrush(RGB(0x33, 0x39, 0x45));
+    g.relay_port = initial.config.relay_port;
+    g.allow_unknown_direct = initial.config.allow_unknown_direct;
     g.dark = initial.config.dark_theme;
     theme_apply_system_mode(g.dark);
     DWORD win_style = WS_OVERLAPPEDWINDOW | WS_CLIPSIBLINGS;

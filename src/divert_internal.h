@@ -31,19 +31,14 @@ struct DivertProxy {
     void *default_handler_ctx;   /* owned ctx for built-in socks handler, if any */
     DivertLogFn logger;
     void *logger_ctx;
+    bool allow_unknown_direct;
     HANDLE ready_event;
     HANDLE cancel_event;
     volatile LONG started;
 };
 
-extern const char *const DIVERT_LOG_READY;
-extern const char *const DIVERT_LOG_CLOSED;
-extern const char *const DIVERT_LOG_BYPASSED;
-
-/* Log helpers used by run loop: render %v args then call logger. */
 void divert_log_ready(DivertProxy *p);
-void divert_log_closed(DivertProxy *p, const AddrPort *remote, const char *err);
-void divert_log_bypassed(DivertProxy *p, const uint64_t counts[5]);
+void divert_log_closed(DivertProxy *p, const AddrPort *remote, const char *host, const char *err);
 
 /* selectRoute(path, remote) on normalized proxy config. Returns route name
  * borrowed from proxy ("default", route name, or ""). */
@@ -51,9 +46,9 @@ const char *divert_select_route_internal(DivertProxy *p, const char *path, const
 /* Config.matches(path) with normalized apps (single-route mode helper). */
 bool divert_apps_match(const StrList *apps, const char *path);
 
-/* handleRoute: dispatch + close/reset semantics. conn ownership taken. */
+/* Dispatch upstream setup. The relay owns socket cleanup. */
 int divert_handle_route(DivertProxy *p, HANDLE cancel_event, SOCKET conn,
-                        const AddrPort *target, const char *route,
+                        const AddrPort *target, const char *route, DivertStream *stream,
                         char *err, size_t errlen);
 
 /* Engine run loop (divert_run.c). */

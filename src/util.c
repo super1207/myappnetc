@@ -325,18 +325,18 @@ void set_err(char *err, size_t errlen, const char *fmt, ...) {
 }
 
 void set_err_win32(char *err, size_t errlen, const char *prefix, DWORD gle) {
-    char msg[512];
-    msg[0] = 0;
-    DWORD n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+    WCHAR msg[512];
+    DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
                              NULL, gle, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-                             msg, (DWORD)sizeof(msg), NULL);
-    if (n == 0) {
-        snprintf(msg, sizeof(msg), "system error %lu", gle);
-    } else {
-        while (n > 0 && (msg[n - 1] == '\r' || msg[n - 1] == '\n' || msg[n - 1] == '.')) msg[--n] = 0;
-        /* keep a trailing period out, matching terse log lines */
+                             msg, ARRAYSIZE(msg), NULL);
+    if (!n) {
+        set_err(err, errlen, "%ssystem error %lu", prefix ? prefix : "", gle);
+        return;
     }
-    set_err(err, errlen, "%s%s (error %lu)", prefix, msg, gle);
+    while (n && (msg[n - 1] == L'\r' || msg[n - 1] == L'\n' || msg[n - 1] == L'.')) msg[--n] = 0;
+    char *text = wide_to_utf8(msg);
+    set_err(err, errlen, "%s%s (error %lu)", prefix ? prefix : "", text, gle);
+    free(text);
 }
 
 char *exe_directory_utf8(void) {

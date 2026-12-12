@@ -7,7 +7,7 @@ typedef struct DirectEntry {
     DivertTuple key;
     uint32_t seq;
     int64_t expires_ms;
-    struct DirectEntry *next;
+    struct DirectEntry *next, *older, *newer;
 } DirectEntry;
 
 struct DivertOwnerJob {
@@ -41,13 +41,15 @@ struct DivertRouter {
     void *inject_ctx;
     DirectEntry *direct_heads[ROUTER_BUCKETS];
     PendingEntry *pending_heads[ROUTER_BUCKETS];
+    DirectEntry *oldest, *newest;
     size_t direct_count;
     size_t pending_count;
     DivertOwnerJob **queue;
     int queue_cap;
     int queue_head, queue_tail, queue_len;
     bool jobs_closed;
-    bool stopping, bypass;
+    bool stopping;
+    bool allow_unknown_direct;
     int64_t next_sweep_ms;
     uint64_t fallbacks[5];
 };
@@ -58,12 +60,13 @@ static size_t bucket_of(const DivertTuple *key) {
 
 DivertRouter *divert_router_new(const DivertTargetSet *targets, DivertFlowTable *table,
                                 DivertOwnerFn owner, void *owner_ctx,
-                                DivertInjectFn inject, void *inject_ctx) {
+                                DivertInjectFn inject, void *inject_ctx, bool allow_unknown_direct) {
     DivertRouter *r = xmalloc(sizeof(*r));
     memset(r, 0, sizeof(*r));
     InitializeCriticalSection(&r->mu);
     InitializeConditionVariable(&r->jobs_cond);
     r->targets = targets;
+    r->allow_unknown_direct = allow_unknown_direct;
     r->table = table;
     r->owner = owner;
     r->owner_ctx = owner_ctx;
@@ -122,6 +125,14 @@ static DirectEntry *direct_find(DivertRouter *r, const DivertTuple *key) {
         if (divert_tuple_equal(&d->key, key)) return d;
     return NULL;
 }
+static void detach_direct(DivertRouter *r, DirectEntry *d) {
+    if (d->older) d->older->newer = d->newer;
+    else r->oldest = d->newer;
+    if (d->newer) d->newer->older = d->older;
+    else r->newest = d->older;
+    r->direct_count--;
+    free(d);
+}
 static void direct_put(DivertRouter *r, const DivertTuple *key, uint32_t seq, int64_t expires) {
     DirectEntry *d = direct_find(r, key);
     if (!d) {
@@ -130,6 +141,11 @@ static void direct_put(DivertRouter *r, const DivertTuple *key, uint32_t seq, in
         size_t b = bucket_of(key);
         d->next = r->direct_heads[b];
         r->direct_heads[b] = d;
+        d->older = r->newest;
+        d->newer = NULL;
+        if (r->newest) r->newest->newer = d;
+        else r->oldest = d;
+        r->newest = d;
         r->direct_count++;
     }
     d->seq = seq;
@@ -142,8 +158,7 @@ static void direct_del(DivertRouter *r, const DivertTuple *key) {
         if (divert_tuple_equal(&(*pp)->key, key)) {
             DirectEntry *dead = *pp;
             *pp = dead->next;
-            free(dead);
-            r->direct_count--;
+            detach_direct(r, dead);
             return;
         }
         pp = &(*pp)->next;
@@ -206,6 +221,16 @@ DivertOwnerJob *divert_router_next_job(DivertRouter *r) {
     return job;
 }
 
+/* Unknown ownership may affect any application. A known proxy mapping
+ * failure never permits direct delivery. A dropped SYN may be retried. */
+static void finish_pending(DivertRouter *r, DivertOwnerJob *job, int64_t now, bool direct) {
+    pending_del(r, &job->p.key);
+    if (!direct) return;
+    if (!r->stopping)
+        direct_put(r, &job->p.key, job->p.seq, now + DIVERT_DIRECT_IDLE_TIMEOUT_MS);
+    r->inject(r->inject_ctx, job->p.raw, job->p.raw_len, &job->addr, false);
+}
+
 void divert_router_resolve(DivertRouter *r, DivertOwnerJob *job) {
     if (!job) return;
     EnterCriticalSection(&r->mu);
@@ -228,65 +253,21 @@ void divert_router_resolve(DivertRouter *r, DivertOwnerJob *job) {
     }
     if (rc != 0) {
         r->fallbacks[0]++;
-        pending_del(r, &job->p.key);
-        if (!r->bypass && !r->stopping)
-            direct_put(r, &job->p.key, job->p.seq, now + DIVERT_DIRECT_IDLE_TIMEOUT_MS);
-        r->inject(r->inject_ctx, job->p.raw, job->p.raw_len, &job->addr, false);
-        LeaveCriticalSection(&r->mu);
-        free(route);
-        job_free(job);
-        return;
-    }
-    if (now >= job->deadline_ms) {
-        r->fallbacks[2]++;
-        pending_del(r, &job->p.key);
-        if (!r->bypass && !r->stopping)
-            direct_put(r, &job->p.key, job->p.seq, now + DIVERT_DIRECT_IDLE_TIMEOUT_MS);
-        r->inject(r->inject_ctx, job->p.raw, job->p.raw_len, &job->addr, false);
-        LeaveCriticalSection(&r->mu);
-        free(route);
-        job_free(job);
-        return;
-    }
-    if (!route || !*route) {
-        pending_del(r, &job->p.key);
-        if (!r->bypass && !r->stopping)
-            direct_put(r, &job->p.key, job->p.seq, now + DIVERT_DIRECT_IDLE_TIMEOUT_MS);
-        r->inject(r->inject_ctx, job->p.raw, job->p.raw_len, &job->addr, false);
-        LeaveCriticalSection(&r->mu);
-        free(route);
-        job_free(job);
-        return;
-    }
-    char add_err[512];
-    /* divert_flow_add_route copies the route string into the flow */
-    if (divert_flow_add_route(r->table, &job->p, route, add_err, sizeof(add_err)) != 0) {
+        finish_pending(r, job, now, r->allow_unknown_direct);
+    } else if (!route || !*route) {
+        finish_pending(r, job, now, true);
+    } else if (divert_flow_add_route(r->table, &job->p, route, errbuf, sizeof(errbuf))) {
         r->fallbacks[3]++;
+        finish_pending(r, job, now, false);
+    } else {
         pending_del(r, &job->p.key);
-        if (!r->bypass && !r->stopping)
-            direct_put(r, &job->p.key, job->p.seq, now + DIVERT_DIRECT_IDLE_TIMEOUT_MS);
-        r->inject(r->inject_ctx, job->p.raw, job->p.raw_len, &job->addr, false);
-        LeaveCriticalSection(&r->mu);
-        free(route);
-        job_free(job);
-        return;
+        bool mapped, drop;
+        divert_flow_rewrite(r->table, &job->p, &mapped, &drop);
+        if (mapped && !drop) r->inject(r->inject_ctx, job->p.raw, job->p.raw_len, &job->addr, true);
     }
-    pending_del(r, &job->p.key);
-    bool mapped, drop;
-    divert_flow_rewrite(r->table, &job->p, &mapped, &drop);
-    if (!drop)
-        r->inject(r->inject_ctx, job->p.raw, job->p.raw_len, &job->addr, mapped);
     LeaveCriticalSection(&r->mu);
     free(route);
     job_free(job);
-}
-
-/* release: mu held. Injects the held SYN directly. Job ownership stays with queue. */
-static void router_release_locked(DivertRouter *r, DivertOwnerJob *job, int64_t now) {
-    pending_del(r, &job->p.key);
-    if (!r->bypass && !r->stopping)
-        direct_put(r, &job->p.key, job->p.seq, now + DIVERT_DIRECT_IDLE_TIMEOUT_MS);
-    r->inject(r->inject_ctx, job->p.raw, job->p.raw_len, &job->addr, false);
 }
 
 void divert_router_process(DivertRouter *r, uint8_t *raw, size_t len, DivertAddress *addr) {
@@ -304,7 +285,7 @@ void divert_router_process(DivertRouter *r, uint8_t *raw, size_t len, DivertAddr
         return;
     }
     int64_t now = now_ms();
-    if (r->stopping || r->bypass) {
+    if (r->stopping) {
         r->inject(r->inject_ctx, raw, len, addr, false);
         LeaveCriticalSection(&r->mu);
         return;
@@ -328,8 +309,7 @@ void divert_router_process(DivertRouter *r, uint8_t *raw, size_t len, DivertAddr
             return; /* retain one SYN until decision/deadline */
         }
         if (!syn) {
-            router_release_locked(r, job, now);
-            r->inject(r->inject_ctx, raw, len, addr, false);
+            if (p.rst) pending_del(r, &p.key);
             LeaveCriticalSection(&r->mu);
             return;
         }
@@ -343,21 +323,15 @@ void divert_router_process(DivertRouter *r, uint8_t *raw, size_t len, DivertAddr
         return;
     }
     if ((int)(r->direct_count + r->pending_count) >= DIVERT_DECISION_LIMIT) {
-        r->bypass = true;
+        /* The queue bounds pending decisions. Evict only a completed direct
+         * decision; established packets without a mapping still pass through. */
         r->fallbacks[4]++;
-        /* snapshot pending jobs (release deletes while iterating) */
-        DivertOwnerJob **jobs = NULL;
-        size_t nj = 0, capj = 0;
-        for (int i = 0; i < ROUTER_BUCKETS; i++)
-            for (PendingEntry *e = r->pending_heads[i]; e; e = e->next) {
-                if (nj == capj) { capj = capj ? capj * 2 : 16; jobs = xrealloc(jobs, capj * sizeof(*jobs)); }
-                jobs[nj++] = e->job;
-            }
-        for (size_t i = 0; i < nj; i++) router_release_locked(r, jobs[i], now);
-        free(jobs);
-        r->inject(r->inject_ctx, raw, len, addr, false);
-        LeaveCriticalSection(&r->mu);
-        return;
+        if (r->oldest) direct_del(r, &r->oldest->key);
+        else {
+            if (r->allow_unknown_direct) r->inject(r->inject_ctx, raw, len, addr, false);
+            LeaveCriticalSection(&r->mu);
+            return;
+        }
     }
     if (addr->Flags & DIVERT_IMPOSTOR_FLAG) {
         direct_put(r, &p.key, p.seq, now + DIVERT_DIRECT_IDLE_TIMEOUT_MS);
@@ -385,7 +359,7 @@ void divert_router_process(DivertRouter *r, uint8_t *raw, size_t len, DivertAddr
     pending_put(r, &p.key, job);
     if (!queue_try_push(r, job)) {
         r->fallbacks[1]++;
-        router_release_locked(r, job, now);
+        finish_pending(r, job, now, r->allow_unknown_direct);
         LeaveCriticalSection(&r->mu);
         job_free(job); /* never queued: nobody else will free it */
         return;
@@ -397,7 +371,7 @@ void divert_router_expire(DivertRouter *r, int64_t now) {
     EnterCriticalSection(&r->mu);
     DivertOwnerJob **jobs = NULL;
     size_t nj = 0, capj = 0;
-    for (int i = 0; i < ROUTER_BUCKETS; i++)
+    for (int i = 0; r->pending_count && i < ROUTER_BUCKETS; i++)
         for (PendingEntry *e = r->pending_heads[i]; e; e = e->next)
             if (now >= e->job->deadline_ms) {
                 if (nj == capj) { capj = capj ? capj * 2 : 16; jobs = xrealloc(jobs, capj * sizeof(*jobs)); }
@@ -405,7 +379,7 @@ void divert_router_expire(DivertRouter *r, int64_t now) {
             }
     for (size_t i = 0; i < nj; i++) {
         r->fallbacks[2]++;
-        router_release_locked(r, jobs[i], now);
+        finish_pending(r, jobs[i], now, r->allow_unknown_direct);
     }
     free(jobs);
     if (now >= r->next_sweep_ms) {
@@ -415,8 +389,7 @@ void divert_router_expire(DivertRouter *r, int64_t now) {
                 if (now >= (*pp)->expires_ms) {
                     DirectEntry *dead = *pp;
                     *pp = dead->next;
-                    free(dead);
-                    r->direct_count--;
+                    detach_direct(r, dead);
                 } else pp = &(*pp)->next;
             }
         }
@@ -441,12 +414,12 @@ void divert_router_stop(DivertRouter *r) {
     int64_t now = now_ms();
     DivertOwnerJob **jobs = NULL;
     size_t nj = 0, capj = 0;
-    for (int i = 0; i < ROUTER_BUCKETS; i++)
+    for (int i = 0; r->pending_count && i < ROUTER_BUCKETS; i++)
         for (PendingEntry *e = r->pending_heads[i]; e; e = e->next) {
             if (nj == capj) { capj = capj ? capj * 2 : 16; jobs = xrealloc(jobs, capj * sizeof(*jobs)); }
             jobs[nj++] = e->job;
         }
-    for (size_t i = 0; i < nj; i++) router_release_locked(r, jobs[i], now);
+    for (size_t i = 0; i < nj; i++) finish_pending(r, jobs[i], now, r->allow_unknown_direct);
     free(jobs);
     r->jobs_closed = true;
     WakeAllConditionVariable(&r->jobs_cond);

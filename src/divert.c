@@ -5,10 +5,6 @@
 #include <stdio.h>
 #include <ctype.h>
 
-const char *const DIVERT_LOG_READY = "ready: apps=%v targets=%v SOCKS5=%s TCP relay=%d (IPv4 + IPv6)";
-const char *const DIVERT_LOG_CLOSED = "closed %s: %v";
-const char *const DIVERT_LOG_BYPASSED = "new connections bypassed: owner=%d queue=%d timeout=%d mapping=%d cache_exhausted=%d";
-
 void divert_target_rule_init(DivertTargetRule *r) { memset(r, 0, sizeof(*r)); }
 void divert_target_rule_free(DivertTargetRule *r) {
     sl_free(&r->ips);
@@ -59,21 +55,14 @@ bool divert_apps_match(const StrList *apps, const char *path_in) {
     return found;
 }
 
-/* ---- normalization ---- */
-static int normalize_config(DivertConfig *cfg, bool custom_handler,
-                            DivertTargetSet *compiled_out, char *err, size_t errlen) {
-    /* cfg is already a private snapshot copy the caller owns */
-    if (divert_compile_targets(cfg->targets, cfg->ntargets, compiled_out, err, errlen) != 0)
-        return -1;
-    if (cfg->relay_port == 0) cfg->relay_port = 34010;
-    if (cfg->connect_timeout_seconds == 0) cfg->connect_timeout_seconds = 10;
-    if (cfg->max_connections == 0) cfg->max_connections = 4096;
-    if (cfg->apps.len == 0) {
-        set_err(err, errlen, "apps must not be empty");
+int divert_validate_endpoints(const StrList *apps, const char *socks5, uint16_t relay_port,
+                              char *err, size_t errlen) {
+    if (apps->len == 0) {
+        set_err(err, errlen, "请至少添加一个应用程序文件名或完整路径");
         return -1;
     }
-    for (size_t i = 0; i < cfg->apps.len; i++) {
-        const char *app = cfg->apps.items[i];
+    for (size_t i = 0; i < apps->len; i++) {
+        const char *app = apps->items[i];
         char *t = trim_space(app);
         /* Go also rejects an embedded NUL; C strings cannot carry one visible
          * to strlen-based code, so only emptiness/wildcards can trigger here. */
@@ -84,17 +73,30 @@ static int normalize_config(DivertConfig *cfg, bool custom_handler,
             return -1;
         }
     }
-    if (!custom_handler) {
+    if (socks5) {
         AddrPort ap;
-        if (!addrport_parse(cfg->socks5, &ap) || !ip_is_loopback(&ap.addr) || ap.port == 0) {
+        if (!addrport_parse(socks5, &ap) || !ip_is_loopback(&ap.addr) || ap.port == 0) {
             set_err(err, errlen, "socks5 must be a numeric loopback IP:port");
             return -1;
         }
-        if (ap.port == cfg->relay_port) {
-            set_err(err, errlen, "socks5 and relay_port must differ");
+        if (ap.port == relay_port) {
+            set_err(err, errlen, "本地中继端口不能与 SOCKS5 端口相同");
             return -1;
         }
     }
+    return 0;
+}
+
+static int normalize_config(DivertConfig *cfg, bool custom_handler,
+                            DivertTargetSet *compiled_out, char *err, size_t errlen) {
+    /* cfg is already a private snapshot copy the caller owns */
+    if (divert_compile_targets(cfg->targets, cfg->ntargets, compiled_out, err, errlen) != 0)
+        return -1;
+    if (cfg->relay_port == 0) cfg->relay_port = 34010;
+    if (cfg->connect_timeout_seconds == 0) cfg->connect_timeout_seconds = 10;
+    if (cfg->max_connections == 0) cfg->max_connections = 4096;
+    if (divert_validate_endpoints(&cfg->apps, custom_handler ? NULL : cfg->socks5,
+                                  cfg->relay_port, err, errlen)) return -1;
     if (cfg->connect_timeout_seconds < 1 || cfg->connect_timeout_seconds > 120 ||
         cfg->max_connections < 1 || cfg->max_connections > 16000) {
         set_err(err, errlen, "invalid timeout (1..120) or max_connections (1..16000)");
@@ -132,67 +134,29 @@ typedef struct {
     int timeout_ms;
 } SocksCtx;
 
-static int socks_handler(void *vctx, HANDLE cancel_event, SOCKET conn,
-                         const AddrPort *target, char *err, size_t errlen) {
-    SocksCtx *ctx = (SocksCtx *)vctx;
-    SOCKET upstream = divert_dial_socks(cancel_event, ctx->socks5, target, ctx->timeout_ms, err, errlen);
-    if (upstream == INVALID_SOCKET) return -1;
-    int rc = divert_relay_tcp(cancel_event, conn, upstream, err, errlen);
-    closesocket(upstream);
-    return rc;
-}
-
-static void default_log(void *ctx, const char *format, const char *a1, const char *a2,
-                        const char *a3, const char *a4, const char *a5) {
-    (void)ctx; (void)format; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
-}
-
-/* Render []string as Go %v: "[a b c]" */
-static char *render_str_slice(const StrList *l) {
-    StrBuf b; sb_init(&b);
-    sb_putc(&b, '[');
-    for (size_t i = 0; i < l->len; i++) sb_printf(&b, "%s%s", i ? " " : "", l->items[i]);
-    sb_putc(&b, ']');
-    return sb_finish(&b);
-}
-/* Render []TargetRule as Go %v: "[{[ip1 ip2] [p1]} ...]" */
-static char *render_targets(const DivertTargetRule *rules, size_t n) {
-    StrBuf b; sb_init(&b);
-    sb_putc(&b, '[');
-    for (size_t i = 0; i < n; i++) {
-        if (i) sb_putc(&b, ' ');
-        sb_putc(&b, '{');
-        char *ips = render_str_slice(&rules[i].ips);
-        char *ports = render_str_slice(&rules[i].ports);
-        sb_printf(&b, "%s %s", ips, ports);
-        free(ips); free(ports);
-        sb_putc(&b, '}');
-    }
-    sb_putc(&b, ']');
-    return sb_finish(&b);
+static int socks_handler(void *ctx, HANDLE cancel, SOCKET conn, const AddrPort *target,
+                         DivertStream *stream, char *err, size_t errlen) {
+    (void)conn;
+    SocksCtx *s = ctx;
+    stream->upstream = divert_dial_socks(cancel, s->socks5, target, s->timeout_ms, err, errlen);
+    return stream->upstream == INVALID_SOCKET ? -1 : 0;
 }
 
 void divert_log_ready(DivertProxy *p) {
     if (!p->logger) return;
-    char *apps = render_str_slice(&p->apps);
-    char *targets = render_targets(p->targets, p->ntargets);
-    char port[16];
-    snprintf(port, sizeof(port), "%u", p->relay_port);
-    p->logger(p->logger_ctx, DIVERT_LOG_READY, apps, targets, p->socks5, port, NULL);
-    free(apps);
-    free(targets);
+    char *line = xasprintf("转发引擎已就绪（IPv4/IPv6，端口 %u）。进程归属不明时%s；映射失败时阻止。",
+                           p->relay_port, p->allow_unknown_direct ? "允许直连" : "阻止连接（包括未选应用）");
+    p->logger(p->logger_ctx, line);
+    free(line);
 }
-void divert_log_closed(DivertProxy *p, const AddrPort *remote, const char *err) {
+void divert_log_closed(DivertProxy *p, const AddrPort *remote, const char *host, const char *err) {
     if (!p->logger) return;
     char rs[160];
     addrport_format(remote, rs, sizeof(rs));
-    p->logger(p->logger_ctx, DIVERT_LOG_CLOSED, rs, err, NULL, NULL, NULL);
-}
-void divert_log_bypassed(DivertProxy *p, const uint64_t counts[5]) {
-    if (!p->logger) return;
-    char a[5][24];
-    for (int i = 0; i < 5; i++) snprintf(a[i], sizeof(a[i]), "%llu", (unsigned long long)counts[i]);
-    p->logger(p->logger_ctx, DIVERT_LOG_BYPASSED, a[0], a[1], a[2], a[3], a[4]);
+    char *line = host && *host ? xasprintf("连接已关闭：%s (%s)，原因：%s", host, rs, err)
+                               : xasprintf("连接已关闭：%s，原因：%s", rs, err);
+    p->logger(p->logger_ctx, line);
+    free(line);
 }
 
 const char *divert_select_route_internal(DivertProxy *p, const char *path, const AddrPort *remote) {
@@ -218,7 +182,7 @@ const char *divert_proxy_select_route(void *ctx, const char *path, const AddrPor
 }
 
 int divert_handle_route(DivertProxy *p, HANDLE cancel_event, SOCKET conn,
-                        const AddrPort *target, const char *route,
+                        const AddrPort *target, const char *route, DivertStream *stream,
                         char *err, size_t errlen) {
     DivertHandlerFn handler = NULL;
     void *hctx = NULL;
@@ -233,21 +197,11 @@ int divert_handle_route(DivertProxy *p, HANDLE cancel_event, SOCKET conn,
         handler = p->handler;
         hctx = p->handler_ctx;
     }
-    int rc;
     if (!handler) {
-        divert_reset_tcp(conn);
         set_err(err, errlen, "unknown connection route");
-        rc = -1;
-    } else {
-        rc = handler(hctx, cancel_event, conn, target, err, errlen);
-        /* On shutdown Go resets the connection (relayTCP's AfterFunc), so a
-         * graceful close must not be used once cancellation was signaled. */
-        if (rc != 0 || (cancel_event && WaitForSingleObject(cancel_event, 0) == WAIT_OBJECT_0))
-            divert_reset_tcp(conn);
-        else
-            closesocket(conn);
+        return -1;
     }
-    return rc;
+    return handler(hctx, cancel_event, conn, target, stream, err, errlen);
 }
 
 DivertProxy *divert_new(const DivertConfig *cfg_in, const DivertOptions *opts, char *err, size_t errlen) {
@@ -256,7 +210,11 @@ DivertProxy *divert_new(const DivertConfig *cfg_in, const DivertOptions *opts, c
     DivertProxy *p = xmalloc(sizeof(*p));
     memset(p, 0, sizeof(*p));
     p->ready_event = CreateEventA(NULL, TRUE, FALSE, NULL);
-    p->cancel_event = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (p->ready_event) p->cancel_event = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!p->cancel_event) {
+        set_err_win32(err, errlen, "create proxy event: ", GetLastError());
+        goto fail;
+    }
     DivertCompiledRoute *compiled = NULL;
     size_t ncompiled = 0;
     DivertTargetRule *flat_targets = NULL;
@@ -356,8 +314,7 @@ DivertProxy *divert_new(const DivertConfig *cfg_in, const DivertOptions *opts, c
         {
             DivertTargetSet tmp;
             if (divert_compile_targets(flat_targets, nflat, &tmp, err, errlen) != 0) {
-                for (size_t i = 0; i < nflat; i++) divert_target_rule_free(&flat_targets[i]);
-                free(flat_targets);
+                divert_target_set_free(&tmp);
                 goto fail_routes;
             }
             divert_target_set_free(&tmp);
@@ -407,12 +364,10 @@ DivertProxy *divert_new(const DivertConfig *cfg_in, const DivertOptions *opts, c
         p->dll_dir = exe_directory_utf8();
         if (!p->dll_dir) p->dll_dir = xstrdup(".");
     }
+    p->allow_unknown_direct = opts && opts->allow_unknown_direct;
     if (opts && opts->logger) {
         p->logger = opts->logger;
         p->logger_ctx = opts->logger_ctx;
-    } else {
-        p->logger = default_log;
-        p->logger_ctx = NULL;
     }
     if (opts && opts->handler) {
         p->handler = opts->handler;
@@ -504,9 +459,12 @@ static bool parse_json_int(const char *raw, long long *out) {
 
 int divert_config_load_file(const char *path, DivertConfig *out, char *err, size_t errlen) {
     divert_config_init(out);
-    FILE *f = fopen(path, "rb");
+    WCHAR *wide = utf8_to_wide(path);
+    FILE *f = _wfopen(wide, L"rb");
+    DWORD open_error = GetLastError();
+    free(wide);
     if (!f) {
-        set_err_win32(err, errlen, "open config: ", GetLastError());
+        set_err_win32(err, errlen, "open config: ", open_error);
         return -1;
     }
     StrBuf b; sb_init(&b);

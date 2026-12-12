@@ -21,17 +21,7 @@ void reset_tcp(SOCKET s) {
 }
 
 void sock_format_error(char *err, size_t errlen, int wsa_err) {
-    /* Winsock error text via FormatMessage */
-    char msg[512];
-    msg[0] = 0;
-    DWORD n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-                             NULL, (DWORD)wsa_err, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-                             msg, (DWORD)sizeof(msg), NULL);
-    if (n == 0) snprintf(msg, sizeof(msg), "winsock error %d", wsa_err);
-    else {
-        while (n > 0 && (msg[n - 1] == '\r' || msg[n - 1] == '\n' || msg[n - 1] == '.')) msg[--n] = 0;
-    }
-    set_err(err, errlen, "%s", msg);
+    set_err_win32(err, errlen, "", (DWORD)wsa_err);
 }
 
 int write_full(SOCKET s, const void *buf, size_t len, char *err, size_t errlen) {
@@ -175,14 +165,16 @@ SOCKET dial_addrport(const AddrPort *target, HANDLE cancel_event, int64_t deadli
             closesocket(s);
             return INVALID_SOCKET;
         }
-        fd_set wf;
+        fd_set wf, errors;
+        FD_ZERO(&errors);
+        FD_SET(s, &errors);
         FD_ZERO(&wf);
         FD_SET(s, &wf);
         struct timeval tv;
         long slice = remain > 100 ? 100 : (long)remain;
         tv.tv_sec = (long)(slice / 1000);
         tv.tv_usec = (long)((slice % 1000) * 1000);
-        int sel = select(0, NULL, &wf, NULL, &tv);
+        int sel = select(0, NULL, &wf, &errors, &tv);
         if (sel == SOCKET_ERROR) {
             sock_format_error(err, errlen, WSAGetLastError());
             closesocket(s);
@@ -192,7 +184,8 @@ SOCKET dial_addrport(const AddrPort *target, HANDLE cancel_event, int64_t deadli
     }
     int so_err = 0;
     int slen = sizeof(so_err);
-    if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&so_err, &slen) == 0 && so_err != 0) {
+    if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&so_err, &slen) != 0) so_err = WSAGetLastError();
+    if (so_err != 0) {
         sock_format_error(err, errlen, so_err);
         closesocket(s);
         return INVALID_SOCKET;

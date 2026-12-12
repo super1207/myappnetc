@@ -25,14 +25,41 @@ static int find_sub(const uint8_t *data, size_t len, const char *needle) {
     return -1;
 }
 
+/* A ClientHello may span several TLS records, including its four-byte header.
+ * Both the reader and parser use the same record boundaries. */
+static int hello_bytes(const uint8_t *data, size_t len, StrBuf *payload) {
+    size_t off = 0, total = 0, need = 4;
+    uint8_t header[4];
+    while (total < need) {
+        if (len - off < 5) return (int)off + 5;
+        if (data[off] != 0x16) return 0;
+        size_t n = be16(data + off + 3);
+        off += 5;
+        if (!n) return 0;
+        if (len - off < n) return (int)(off + n);
+        if (total < 4) {
+            memcpy(header + total, data + off, n < 4 - total ? n : 4 - total);
+            if (header[0] != 1) return 0;
+            if (total + n >= 4) need = 4u + ((size_t)header[1] << 16) + be16(header + 2);
+        }
+        if (payload) sb_putn(payload, data + off, n);
+        total += n;
+        off += n;
+    }
+    return (int)off;
+}
+
 int needed_bytes(const uint8_t *data, size_t len, int limit) {
     if (len == 0) return 1;
     if (data[0] == 0x16) {
-        if (len < 5) return 5;
-        int length = be16(data + 3);
-        int need = 5 + length;
-        if (need > limit) return limit;
-        return need;
+        int need = hello_bytes(data, len, NULL);
+        if (!need) return (int)len;
+        return need > limit ? limit : need;
+    }
+    if (len <= 12) {
+        size_t i = 0;
+        while (i < len && data[i] >= 'A' && data[i] <= 'Z') i++;
+        if (i == len) return (int)len + 1;
     }
     if (looks_like_http(data, len)) {
         if (find_sub(data, len, "\r\n\r\n") >= 0 || find_sub(data, len, "\n\n") >= 0)
@@ -94,17 +121,9 @@ char *sanitize_host(const char *value_in) {
 static char *parse_tls_server_name(const uint8_t *records, size_t len) {
     /* reassemble handshake payload from complete records */
     StrBuf hs; sb_init(&hs);
-    size_t off = 0;
-    while (len - off >= 5) {
-        if (records[off] != 0x16) break;
-        int length = be16(records + off + 3);
-        if (len - off < 5 + (size_t)length) break;
-        if (length > 0 && records[off + 5] == 0x01)
-            sb_putn(&hs, records + off + 5, (size_t)length);
-        off += 5 + (size_t)length;
-    }
+    int need = hello_bytes(records, len, &hs);
     char *empty = xstrdup("");
-    if (hs.len < 4 || (uint8_t)hs.data[0] != 0x01) { sb_free(&hs); return empty; }
+    if (!need || (size_t)need > len || hs.len < 4) { sb_free(&hs); return empty; }
     int length = ((uint8_t)hs.data[1] << 16) | ((uint8_t)hs.data[2] << 8) | (uint8_t)hs.data[3];
     if (length > (int)hs.len - 4) length = (int)hs.len - 4;
     const uint8_t *body = (const uint8_t *)hs.data + 4;
@@ -146,6 +165,7 @@ static char *parse_tls_server_name(const uint8_t *records, size_t len) {
                     char *clean = sanitize_host(name);
                     free(name);
                     sb_free(&hs);
+                    free(empty);
                     return clean;
                 }
             }

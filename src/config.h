@@ -10,6 +10,7 @@ typedef struct {
     StrList domains;
     long long relay_port; /* 0 = auto */
     bool dark_theme;
+    bool allow_unknown_direct;
     bool legacy_filters_cleared;
 } UserConfig;
 
@@ -24,13 +25,5 @@ int save_user_config(const char *path, const UserConfig *cfg, char *err, size_t 
 
 void user_config_clean(UserConfig *c); /* in place: trim lists, default socks5 */
 int validate_user_config(UserConfig *cfg, char *err, size_t errlen); /* cfg normalized in place on success */
-
-/* engineConfig / handlerEngineConfig (config.go): validate via engine rules.
- * On success out_validate holds cleaned config; out_engine filled (socks5 as in
- * input for engine_config, cleared for handler_engine_config). */
-int engine_config(const UserConfig *in, UserConfig *out_clean,
-                  DivertConfig *out_engine, char *err, size_t errlen);
-int handler_engine_config(const UserConfig *in, UserConfig *out_clean,
-                          DivertConfig *out_engine, char *err, size_t errlen);
 
 #endif

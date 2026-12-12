@@ -26,17 +26,17 @@ typedef struct DivertConfig {
 
 typedef struct DivertProxy DivertProxy;
 
-/* Handler returns 0 on success; nonzero with err filled (UTF-8) on failure.
- * The engine closes/resets the socket after the handler returns. */
+/* Successful setup transfers the upstream socket and optional owned prefix. */
+typedef struct {
+    SOCKET upstream;
+    char *host; /* Owned until relay_close, including failed setup. */
+    uint8_t *prefix;
+    size_t len;
+} DivertStream;
 typedef int (*DivertHandlerFn)(void *ctx, HANDLE cancel_event, SOCKET conn,
-                               const AddrPort *target, char *err, size_t errlen);
-
-/* Engine log callback. format is one of the canonical Go format strings used
- * by app-divert; args a1.. are pre-rendered substitutions (%v slices already
- * rendered like Go's %v, %d rendered decimal). May be called from many threads. */
-typedef void (*DivertLogFn)(void *ctx, const char *format,
-                            const char *a1, const char *a2, const char *a3,
-                            const char *a4, const char *a5);
+                               const AddrPort *target, DivertStream *stream,
+                               char *err, size_t errlen);
+typedef void (*DivertLogFn)(void *ctx, const char *message);
 
 typedef struct DivertRoute {
     const char *name;
@@ -55,6 +55,7 @@ typedef struct DivertOptions {
     void *handler_ctx;
     DivertLogFn logger;
     void *logger_ctx;
+    bool allow_unknown_direct;
 } DivertOptions;
 
 void divert_target_rule_init(DivertTargetRule *r);
@@ -64,7 +65,10 @@ void divert_config_free(DivertConfig *c);
 void divert_config_copy(DivertConfig *dst, const DivertConfig *src);
 int divert_config_load_file(const char *path, DivertConfig *out, char *err, size_t errlen);
 
-/* Go divert.New: validates + snapshots config; opens no sockets/driver.
+int divert_validate_endpoints(const StrList *apps, const char *socks5, uint16_t relay_port,
+                              char *err, size_t errlen);
+
+/* divert_new: validates + snapshots config; opens no sockets/driver.
  * Returns NULL and fills err on failure. */
 DivertProxy *divert_new(const DivertConfig *cfg, const DivertOptions *opts, char *err, size_t errlen);
 void divert_free(DivertProxy *p);
