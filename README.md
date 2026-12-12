@@ -2,6 +2,8 @@
 
 MyAppNet 可将指定应用的网络连接转发到本机 SOCKS5 代理。
 
+![MyAppNet 深色模式运行截图](assets/screenshot.png)
+
 ## 使用
 
 1. 从 [Releases](https://github.com/super1207/myappnetc/releases/latest) 下载 Windows x64 压缩包并解压。
