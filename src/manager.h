@@ -28,6 +28,7 @@ Manager *manager_new(const char *config_path, char *err, size_t errlen);
 void manager_free(Manager *m);
 int manager_save(Manager *m, const UserConfig *cfg, char *err, size_t errlen);
 int manager_start(Manager *m, const UserConfig *cfg, char *err, size_t errlen);
+bool manager_toggle_debug(Manager *m);
 bool manager_stop(Manager *m);
 int manager_shutdown(Manager *m, int timeout_ms, char *err, size_t errlen);
 void manager_reap_finished(Manager *m); /* call from GUI thread periodically */

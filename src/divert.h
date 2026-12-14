@@ -30,6 +30,7 @@ typedef struct DivertProxy DivertProxy;
 typedef struct {
     SOCKET upstream;
     bool proxied;
+    const char *app; /* Borrowed from the claimed flow until relay_close. */
     char *host; /* Owned until relay_close, including failed setup. */
     uint8_t *prefix;
     size_t len;
@@ -57,7 +58,6 @@ typedef struct DivertOptions {
     DivertLogFn logger;
     void *logger_ctx;
     int16_t windivert_priority;
-    bool allow_unknown_direct;
 } DivertOptions;
 
 void divert_target_rule_init(DivertTargetRule *r);

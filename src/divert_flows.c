@@ -5,6 +5,7 @@
 
 struct DivertFlow {
     char *route;
+    char *app;
     DivertTuple original;
     uint16_t translated;
     uint32_t seq;
@@ -49,6 +50,7 @@ DivertFlowTable *divert_flow_table_new(uint16_t relay_port, int limit) {
 
 static void flow_free(DivertFlow *f) {
     free(f->route);
+    free(f->app);
     free(f);
 }
 
@@ -126,7 +128,7 @@ void divert_flow_expire(DivertFlowTable *t, int64_t now_ms_value) {
     LeaveCriticalSection(&t->mu);
 }
 
-int divert_flow_add_route(DivertFlowTable *t, const DivertPacket *p, const char *route,
+int divert_flow_add_route(DivertFlowTable *t, const DivertPacket *p, const char *route, const char *app,
                           char *err, size_t errlen) {
     EnterCriticalSection(&t->mu);
     if (t->stopping) {
@@ -186,6 +188,7 @@ int divert_flow_add_route(DivertFlowTable *t, const DivertPacket *p, const char 
         DivertFlow *f = xmalloc(sizeof(*f));
         memset(f, 0, sizeof(*f));
         f->route = xstrdup(route ? route : "default");
+        f->app = xstrdup(app && *app ? app : "未知程序");
         f->original = p->key;
         f->translated = port;
         f->seq = p->seq;
@@ -292,6 +295,7 @@ size_t divert_flow_count(DivertFlowTable *t) {
     LeaveCriticalSection(&t->mu);
     return n;
 }
+const char *divert_flow_app(DivertFlow *f) { return f->app; }
 const char *divert_flow_route(DivertFlow *f) { return f->route; }
 DivertTuple divert_flow_original(DivertFlow *f) { return f->original; }
 

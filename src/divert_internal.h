@@ -32,14 +32,13 @@ struct DivertProxy {
     DivertLogFn logger;
     void *logger_ctx;
     int16_t windivert_priority;
-    bool allow_unknown_direct;
     HANDLE ready_event;
     HANDLE cancel_event;
     volatile LONG started;
 };
 
 void divert_log_ready(DivertProxy *p);
-void divert_log_closed(DivertProxy *p, const AddrPort *remote, const char *host, const char *err);
+void divert_log_closed(DivertProxy *p, const AddrPort *remote, const char *app, const char *host, const char *err);
 
 /* selectRoute(path, remote) on normalized proxy config. Returns route name
  * borrowed from proxy ("default", route name, or ""). */

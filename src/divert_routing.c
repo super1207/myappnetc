@@ -49,7 +49,6 @@ struct DivertRouter {
     int queue_head, queue_tail, queue_len;
     bool jobs_closed;
     bool stopping;
-    bool allow_unknown_direct;
     int64_t next_sweep_ms;
     uint64_t fallbacks[5];
 };
@@ -60,13 +59,12 @@ static size_t bucket_of(const DivertTuple *key) {
 
 DivertRouter *divert_router_new(const DivertTargetSet *targets, DivertFlowTable *table,
                                 DivertOwnerFn owner, void *owner_ctx,
-                                DivertInjectFn inject, void *inject_ctx, bool allow_unknown_direct) {
+                                DivertInjectFn inject, void *inject_ctx) {
     DivertRouter *r = xmalloc(sizeof(*r));
     memset(r, 0, sizeof(*r));
     InitializeCriticalSection(&r->mu);
     InitializeConditionVariable(&r->jobs_cond);
     r->targets = targets;
-    r->allow_unknown_direct = allow_unknown_direct;
     r->table = table;
     r->owner = owner;
     r->owner_ctx = owner_ctx;
@@ -238,25 +236,25 @@ void divert_router_resolve(DivertRouter *r, DivertOwnerJob *job) {
     bool active = e && e->job == job;
     LeaveCriticalSection(&r->mu);
     if (!active) { job_free(job); return; }
-    char *route = NULL;
+    char *route = NULL, *app = NULL;
     char errbuf[1024];
     errbuf[0] = 0;
-    int rc = r->owner(r->owner_ctx, &job->p.key, &route, errbuf, sizeof(errbuf));
+    int rc = r->owner(r->owner_ctx, &job->p.key, &route, &app, errbuf, sizeof(errbuf));
     EnterCriticalSection(&r->mu);
     int64_t now = now_ms();
     e = pending_find(r, &job->p.key);
     if (!e || e->job != job) {
         LeaveCriticalSection(&r->mu);
-        free(route);
+        free(route); free(app);
         job_free(job);
         return;
     }
     if (rc != 0) {
         r->fallbacks[0]++;
-        finish_pending(r, job, now, r->allow_unknown_direct);
+        finish_pending(r, job, now, true);
     } else if (!route || !*route) {
         finish_pending(r, job, now, true);
-    } else if (divert_flow_add_route(r->table, &job->p, route, errbuf, sizeof(errbuf))) {
+    } else if (divert_flow_add_route(r->table, &job->p, route, app, errbuf, sizeof(errbuf))) {
         r->fallbacks[3]++;
         finish_pending(r, job, now, false);
     } else {
@@ -266,7 +264,7 @@ void divert_router_resolve(DivertRouter *r, DivertOwnerJob *job) {
         if (mapped && !drop) r->inject(r->inject_ctx, job->p.raw, job->p.raw_len, &job->addr, true);
     }
     LeaveCriticalSection(&r->mu);
-    free(route);
+    free(route); free(app);
     job_free(job);
 }
 
@@ -328,7 +326,7 @@ void divert_router_process(DivertRouter *r, uint8_t *raw, size_t len, DivertAddr
         r->fallbacks[4]++;
         if (r->oldest) direct_del(r, &r->oldest->key);
         else {
-            if (r->allow_unknown_direct) r->inject(r->inject_ctx, raw, len, addr, false);
+            r->inject(r->inject_ctx, raw, len, addr, false);
             LeaveCriticalSection(&r->mu);
             return;
         }
@@ -359,7 +357,7 @@ void divert_router_process(DivertRouter *r, uint8_t *raw, size_t len, DivertAddr
     pending_put(r, &p.key, job);
     if (!queue_try_push(r, job)) {
         r->fallbacks[1]++;
-        finish_pending(r, job, now, r->allow_unknown_direct);
+        finish_pending(r, job, now, true);
         LeaveCriticalSection(&r->mu);
         job_free(job); /* never queued: nobody else will free it */
         return;
@@ -379,7 +377,7 @@ void divert_router_expire(DivertRouter *r, int64_t now) {
             }
     for (size_t i = 0; i < nj; i++) {
         r->fallbacks[2]++;
-        finish_pending(r, jobs[i], now, r->allow_unknown_direct);
+        finish_pending(r, jobs[i], now, true);
     }
     free(jobs);
     if (now >= r->next_sweep_ms) {
@@ -419,7 +417,7 @@ void divert_router_stop(DivertRouter *r) {
             if (nj == capj) { capj = capj ? capj * 2 : 16; jobs = xrealloc(jobs, capj * sizeof(*jobs)); }
             jobs[nj++] = e->job;
         }
-    for (size_t i = 0; i < nj; i++) finish_pending(r, jobs[i], now, r->allow_unknown_direct);
+    for (size_t i = 0; i < nj; i++) finish_pending(r, jobs[i], now, true);
     free(jobs);
     r->jobs_closed = true;
     WakeAllConditionVariable(&r->jobs_cond);

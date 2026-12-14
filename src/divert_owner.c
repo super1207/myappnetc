@@ -135,9 +135,20 @@ void divert_matcher_free(DivertProcessMatcher *m) {
 
 /* The returned route string is owned by the caller (matches may run
  * concurrently, so a shared scratch buffer would be overwritten/freed). */
+static void select_process_route(DivertProcessMatcher *m, const char *path, const AddrPort *remote,
+                                 char **route_out, char **app_out) {
+    const char *route = m->select_route(m->select_ctx, path, remote);
+    *route_out = xstrdup(route ? route : "");
+    if (route && *route) {
+        const char *base = strrchr(path, '\\');
+        *app_out = xstrdup(base ? base + 1 : path);
+    }
+}
+
 int divert_matcher_matches(DivertProcessMatcher *m, const DivertTuple *key,
-                           char **route_out, char *err, size_t errlen) {
+                           char **route_out, char **app_out, char *err, size_t errlen) {
     *route_out = NULL;
+    *app_out = NULL;
     uint32_t pid = 0;
     OwnerTable *table = &m->tables[key->local.addr.family == 6 ? 1 : 0];
     if (connection_owner(table, key, &pid, err, errlen) != 0) return -1;
@@ -152,8 +163,7 @@ int divert_matcher_matches(DivertProcessMatcher *m, const DivertTuple *key,
         if (e->pid != pid) continue;
         DWORD st = WaitForSingleObject(e->handle, 0);
         if (st == WAIT_TIMEOUT && now < e->expires_ms) {
-            const char *route = m->select_route(m->select_ctx, e->path, &key->remote);
-            *route_out = xstrdup(route ? route : "");
+            select_process_route(m, e->path, &key->remote, route_out, app_out);
             LeaveCriticalSection(&m->mu);
             return 0;
         }
@@ -191,8 +201,7 @@ int divert_matcher_matches(DivertProcessMatcher *m, const DivertTuple *key,
             } else i++;
         }
     }
-    const char *route = m->select_route(m->select_ctx, path, &key->remote);
-    *route_out = xstrdup(route ? route : "");
+    select_process_route(m, path, &key->remote, route_out, app_out);
     if (m->cache_len < 256) {
         /* ownership of path moves into the cache; never freed by the caller */
         CacheEntry *e = &m->cache[m->cache_len++];

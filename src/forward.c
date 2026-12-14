@@ -17,6 +17,7 @@ Forwarder *forwarder_new(const char *socks5, const DomainMatcher *domains, int t
     }
     f->timeout_ms = timeout_ms;
     f->allow_unknown_direct = false;
+    f->debug_mode = NULL;
     f->logger = NULL;
     f->logger_ctx = NULL;
     return f;
@@ -39,7 +40,7 @@ static int read_prefix(HANDLE cancel_event, SOCKET conn, int timeout_ms,
     *prefix_out = NULL;
     *len_out = 0;
     *host_out = NULL;
-    int64_t deadline = now_ms() + 120;
+    int64_t deadline = now_ms() + 1000;
     StrBuf prefix; sb_init(&prefix);
     uint8_t chunk[2048];
     while (prefix.len < MAX_SNIFF_BYTES) {
@@ -80,8 +81,12 @@ int forwarder_handle(void *ctx, HANDLE cancel, SOCKET conn, const AddrPort *targ
                      DivertStream *stream, char *err, size_t errlen) {
     Forwarder *f = ctx;
     bool filtered = !domain_matcher_empty(&f->domains);
-    /* Sniff independently of routing rules. Bound optional inspection so an
-     * incomplete request cannot occupy a setup worker for the dial timeout. */
+    if (!filtered && !(f->debug_mode && InterlockedCompareExchange(f->debug_mode, 0, 0))) {
+        stream->proxied = true;
+        stream->upstream = divert_dial_socks(cancel, f->socks5, target, f->timeout_ms, err, errlen);
+        return stream->upstream == INVALID_SOCKET ? -1 : 0;
+    }
+    /* Optional debug inspection has a shorter deadline than rule matching. */
     if (read_prefix(cancel, conn, filtered ? f->timeout_ms : 500, &stream->prefix,
                     &stream->len, &stream->host, err, errlen)) return -1;
     const char *host = stream->host;
@@ -93,7 +98,7 @@ int forwarder_handle(void *ctx, HANDLE cancel, SOCKET conn, const AddrPort *targ
     if (f->logger && (filtered || *host)) {
         char address[160];
         addrport_format(target, address, sizeof(address));
-        char *line = xasprintf("%s：%s → %s", matched ? "代理" : *host ? "规则直连" : "异常直连",
+        char *line = xasprintf("[%s] %s：%s → %s", stream->app, matched ? "代理" : *host ? "规则直连" : "异常直连",
                                *host ? host : "未知域名", address);
         f->logger(f->logger_ctx, line);
         free(line);

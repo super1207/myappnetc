@@ -15,9 +15,9 @@ typedef const char *(*DivertSelectRouteFn)(void *ctx, const char *process_path, 
 typedef struct DivertProcessMatcher DivertProcessMatcher;
 DivertProcessMatcher *divert_matcher_new(DivertSelectRouteFn select_route, void *select_ctx);
 void divert_matcher_free(DivertProcessMatcher *m);
-/* Returns route name (caller frees with free(); NULL/"" means no interception)
+/* Returns an owned app filename on match and route name (caller frees with free(); NULL/"" means no interception)
  * or -1 with err filled. */
 int divert_matcher_matches(DivertProcessMatcher *m, const DivertTuple *key,
-                           char **route_out, char *err, size_t errlen);
+                           char **route_out, char **app_out, char *err, size_t errlen);
 
 #endif

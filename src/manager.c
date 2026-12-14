@@ -26,6 +26,7 @@ struct Manager {
     ManagerStatus status;
     char *last_error;
     StrList logs;
+    volatile LONG debug_mode;
     Session *running;
     Session *finished;    /* completed sessions awaiting reap (GUI thread) */
 };
@@ -123,6 +124,13 @@ static void manager_engine_log(void *ctx, const char *line) {
     EnterCriticalSection(&m->mu);
     append_log_locked(m, line);
     LeaveCriticalSection(&m->mu);
+}
+
+bool manager_toggle_debug(Manager *m) {
+    bool enabled = InterlockedXor(&m->debug_mode, 1) == 0;
+    manager_engine_log(m, enabled ? "调试模式已开启，新连接将读取首包识别域名。"
+                                  : "调试模式已关闭，仅配置域名规则时读取首包。");
+    return enabled;
 }
 
 /* ---- session threads ---- */
@@ -240,6 +248,7 @@ int manager_start(Manager *m, const UserConfig *cfg_in, char *err, size_t errlen
         engine.relay_port = port;
     }
     Forwarder *handler = forwarder_new(cleaned.socks5, &matcher, 10 * 1000);
+    handler->debug_mode = &m->debug_mode;
     handler->allow_unknown_direct = cleaned.allow_unknown_direct;
     forwarder_set_logger(handler, manager_engine_log, m);
     domain_matcher_free(&matcher);
@@ -253,7 +262,6 @@ int manager_start(Manager *m, const UserConfig *cfg_in, char *err, size_t errlen
     DivertOptions opts;
     memset(&opts, 0, sizeof(opts));
     opts.windivert_priority = (int16_t)cleaned.windivert_priority;
-    opts.allow_unknown_direct = cleaned.allow_unknown_direct;
     opts.dll_dir = runtime_dir;
     opts.handler = forwarder_handle;
     opts.handler_ctx = handler;

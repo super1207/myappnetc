@@ -22,7 +22,7 @@
 extern HINSTANCE g_hInstance;
 
 #define IDI_APPICON_RES 1
-#define APP_VERSION L"v1.2.0"
+#define APP_VERSION L"v1.3.0"
 
 /* Control ids (parent chain mirrors Walk: main window -> clientComposite ->
  * group/composite containers -> real Win32 controls). */
@@ -185,6 +185,8 @@ typedef struct {
     HWND credit_static;
     HWND config_static;
     HWND icon_static;
+    DWORD last_logo_click;
+    unsigned logo_clicks;
     HWND traffic;
     uint64_t last_bytes[2];
     ULONGLONG rate_time;
@@ -2433,7 +2435,23 @@ int run_desktop(Manager *mgr, bool tray_start, char *err, size_t errlen) {
                 }
             }
         }
+        if (msg.message == WM_LBUTTONDOWN && msg.hwnd != g.icon_static)
+            g.logo_clicks = 0;
         if (msg.message == WM_LBUTTONDOWN && is_drag_surface(&g, msg.hwnd)) {
+            if (msg.hwnd == g.icon_static) {
+                if (!DragDetect(msg.hwnd, msg.pt)) {
+                    if (msg.time - g.last_logo_click > GetDoubleClickTime()) g.logo_clicks = 0;
+                    g.last_logo_click = msg.time;
+                    if (++g.logo_clicks == 5) {
+                        g.logo_clicks = 0;
+                        bool debug = manager_toggle_debug(g.mgr);
+                        SetWindowTextW(g.subtitle_static, debug ? L"调试模式 · 识别首包域名"
+                                                               : L"按应用与域名转发 TCP 流量");
+                    }
+                    continue;
+                }
+                g.logo_clicks = 0;
+            }
             ReleaseCapture();
             SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(msg.pt.x, msg.pt.y));
             continue;

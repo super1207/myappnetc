@@ -64,17 +64,17 @@ static void run_fail(RunCtx *rc, const char *err) {
     LeaveCriticalSection(&rc->fail_mu);
 }
 
-static int owner_fn(void *ctx, const DivertTuple *key, char **route_out,
+static int owner_fn(void *ctx, const DivertTuple *key, char **route_out, char **app_out,
                     char *err, size_t errlen) {
     RunCtx *rc = (RunCtx *)ctx;
-    return divert_matcher_matches(rc->matcher, key, route_out, err, errlen);
+    return divert_matcher_matches(rc->matcher, key, route_out, app_out, err, errlen);
 }
 
 static void relay_close(Relay *r, const char *error) {
     if (error) {
         if (*error && WaitForSingleObject(r->run->relay_cancel, 0) != WAIT_OBJECT_0) {
             DivertTuple key = divert_flow_original(r->flow);
-            divert_log_closed(r->run->proxy, &key.remote, r->stream.host, error);
+            divert_log_closed(r->run->proxy, &key.remote, r->stream.app, r->stream.host, error);
         }
         reset_tcp(r->conn);
         reset_tcp(r->stream.upstream);
@@ -325,6 +325,7 @@ static DWORD WINAPI accept_thread(LPVOID arg) {
         r->run = rc;
         r->conn = conn;
         r->flow = f;
+        r->stream.app = divert_flow_app(f);
         r->stream.upstream = INVALID_SOCKET;
         if (!enqueue(rc->setup, r)) relay_close(r, "连接队列不可用");
     }
@@ -472,7 +473,7 @@ int divert_run_internal(DivertProxy *p, char *err, size_t errlen) {
     }
     rc.table = divert_flow_table_new(p->relay_port, p->max_connections);
     rc.matcher = divert_matcher_new(divert_proxy_select_route, p);
-    rc.router = divert_router_new(&p->target_set, rc.table, owner_fn, &rc, inject_adapter, &rc, p->allow_unknown_direct);
+    rc.router = divert_router_new(&p->target_set, rc.table, owner_fn, &rc, inject_adapter, &rc);
     HANDLE accepts[2] = {NULL, NULL};
     HANDLE workers[4] = {NULL};
     HANDLE recv_th = NULL, janitor_th = NULL;
