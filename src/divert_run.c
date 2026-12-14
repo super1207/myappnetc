@@ -496,7 +496,6 @@ int divert_run_internal(DivertProxy *p, char *err, size_t errlen) {
     janitor_th = CreateThread(NULL, 0, janitor_thread, &rc, 0, NULL);
     if (!janitor_th) goto spawn_failed;
     SetEvent(p->ready_event);
-    divert_log_ready(p);
     /* wait for cancel or fatal failure */
     {
         HANDLE waits[2] = {p->cancel_event, rc.fail_event};

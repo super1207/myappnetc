@@ -4,16 +4,19 @@
 #include "util.h"
 #include "divert.h"
 
+/* Product-fixed engine settings. These are intentionally not configurable
+ * through config.json. */
+#define MYAPPNET_RELAY_PORT 0u                  /* 0 = auto-select a free relay port */
+#define MYAPPNET_WINDIVERT_PRIORITY 100
+
 typedef struct {
     StrList apps;
     char *socks5;
     StrList domains;
-    int windivert_priority;
-    long long relay_port; /* 0 = auto */
     bool auto_start_proxy;
     bool dark_theme;
-    bool allow_unknown_direct;
-    bool legacy_filters_cleared;
+    bool legacy_filters_cleared; /* internal migration flag, never persisted */
+    bool fixed_options_ignored;  /* internal migration flag, never persisted */
 } UserConfig;
 
 void user_config_init(UserConfig *c);

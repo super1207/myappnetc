@@ -14,7 +14,7 @@ typedef void (*DivertInjectFn)(void *ctx, uint8_t *raw, size_t len, DivertAddres
 
 typedef struct DivertRouter DivertRouter;
 
-#define DIVERT_OWNER_LOOKUP_TIMEOUT_MS 50
+#define DIVERT_OWNER_LOOKUP_TIMEOUT_MS 1000
 #define DIVERT_DIRECT_IDLE_TIMEOUT_MS (10 * 60 * 1000)
 #define DIVERT_DECISION_LIMIT 65536
 

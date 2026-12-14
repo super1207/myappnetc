@@ -37,7 +37,6 @@ struct DivertProxy {
     volatile LONG started;
 };
 
-void divert_log_ready(DivertProxy *p);
 void divert_log_closed(DivertProxy *p, const AddrPort *remote, const char *app, const char *host, const char *err);
 
 /* selectRoute(path, remote) on normalized proxy config. Returns route name

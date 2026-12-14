@@ -143,13 +143,6 @@ static int socks_handler(void *ctx, HANDLE cancel, SOCKET conn, const AddrPort *
     return stream->upstream == INVALID_SOCKET ? -1 : 0;
 }
 
-void divert_log_ready(DivertProxy *p) {
-    if (!p->logger) return;
-    char *line = xasprintf("转发引擎已就绪（IPv4/IPv6，端口 %u，优先级 %d）。进程归属不明时直连，映射失败时阻止。",
-                           p->relay_port, p->windivert_priority);
-    p->logger(p->logger_ctx, line);
-    free(line);
-}
 void divert_log_closed(DivertProxy *p, const AddrPort *remote, const char *app, const char *host, const char *err) {
     if (!p->logger) return;
     char rs[160];

@@ -118,6 +118,16 @@ char *sanitize_host(const char *value_in) {
 }
 
 /* TLS ClientHello SNI extraction (parseTLSServerName). */
+/* Real ECH outer ClientHellos use a cover domain as SNI. Chrome/Firefox also
+ * send GREASE ECH (0xfe0d) on nearly every ClientHello, where the outer SNI
+ * is still the real target. Only a known cover domain is treated as hiding
+ * the target; extension presence alone is not evidence of real ECH. */
+static bool is_ech_cover_domain(const char *host) {
+    if (!host || !*host) return false;
+    return ascii_equal_fold(host, "cloudflare-ech.com") ||
+           has_suffix(host, ".cloudflare-ech.com");
+}
+
 static char *parse_tls_server_name(const uint8_t *records, size_t len) {
     /* reassemble handshake payload from complete records */
     StrBuf hs; sb_init(&hs);
@@ -147,6 +157,18 @@ static char *parse_tls_server_name(const uint8_t *records, size_t len) {
     pos += 2;
     if (extensions_length > blen - pos) extensions_length = blen - pos;
     int endpos = pos + extensions_length;
+    /* Scan the whole extension list for encrypted_client_hello (0xfe0d);
+     * extension order is not guaranteed, so this must complete before the
+     * SNI extension is trusted or rejected. */
+    bool ech_present = false;
+    for (int p = pos; p + 4 <= endpos;) {
+        int ext_type = be16(body + p);
+        int size = be16(body + p + 2);
+        p += 4;
+        if (p + size > endpos) { sb_free(&hs); return empty; }
+        if (ext_type == 0xfe0d) ech_present = true;
+        p += size;
+    }
     while (pos + 4 <= endpos) {
         int ext_type = be16(body + pos);
         int size = be16(body + pos + 2);
@@ -165,6 +187,10 @@ static char *parse_tls_server_name(const uint8_t *records, size_t len) {
                     char *clean = sanitize_host(name);
                     free(name);
                     sb_free(&hs);
+                    if (ech_present && is_ech_cover_domain(clean)) {
+                        free(clean);
+                        return empty;
+                    }
                     free(empty);
                     return clean;
                 }

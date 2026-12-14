@@ -16,7 +16,6 @@ Forwarder *forwarder_new(const char *socks5, const DomainMatcher *domains, int t
         sl_copy_into(&f->domains.suffixes, &domains->suffixes);
     }
     f->timeout_ms = timeout_ms;
-    f->allow_unknown_direct = false;
     f->debug_mode = NULL;
     f->logger = NULL;
     f->logger_ctx = NULL;
@@ -81,31 +80,27 @@ int forwarder_handle(void *ctx, HANDLE cancel, SOCKET conn, const AddrPort *targ
                      DivertStream *stream, char *err, size_t errlen) {
     Forwarder *f = ctx;
     bool filtered = !domain_matcher_empty(&f->domains);
-    if (!filtered && !(f->debug_mode && InterlockedCompareExchange(f->debug_mode, 0, 0))) {
-        stream->proxied = true;
-        stream->upstream = divert_dial_socks(cancel, f->socks5, target, f->timeout_ms, err, errlen);
-        return stream->upstream == INVALID_SOCKET ? -1 : 0;
-    }
+    bool inspect = filtered || (f->debug_mode && InterlockedCompareExchange(f->debug_mode, 0, 0));
     /* Optional debug inspection has a shorter deadline than rule matching. */
-    if (read_prefix(cancel, conn, filtered ? f->timeout_ms : 500, &stream->prefix,
-                    &stream->len, &stream->host, err, errlen)) return -1;
-    const char *host = stream->host;
-    if (filtered && !*host && !f->allow_unknown_direct) {
-        set_err(err, errlen, "无法识别目标域名，已阻止连接");
-        return -1;
-    }
-    bool matched = !filtered || domain_matches(&f->domains, host);
-    if (f->logger && (filtered || *host)) {
+    if (inspect && read_prefix(cancel, conn, filtered ? f->timeout_ms : 500, &stream->prefix,
+                               &stream->len, &stream->host, err, errlen)) return -1;
+    /* Only domain rules may replace the original IP with a SOCKS5 hostname.
+     * A debug-only observation is for logging, even when it yields a name. */
+    const char *route_host = filtered && *stream->host ? stream->host : NULL;
+    bool matched = !route_host || domain_matches(&f->domains, route_host);
+    /* Log every inspected connection, including debug-only inspection where
+     * no host name could be extracted. */
+    if (inspect && f->logger) {
         char address[160];
         addrport_format(target, address, sizeof(address));
-        char *line = xasprintf("[%s] %s：%s → %s", stream->app, matched ? "代理" : *host ? "规则直连" : "异常直连",
-                               *host ? host : "未知域名", address);
+        char *line = xasprintf("[%s] %s：%s → %s", stream->app, matched ? "代理" : "规则直连",
+                               *stream->host ? stream->host : "未知域名", address);
         f->logger(f->logger_ctx, line);
         free(line);
     }
     stream->proxied = matched;
     stream->upstream = matched ?
-        divert_dial_socks_host(cancel, f->socks5, host, target, f->timeout_ms, err, errlen) :
+        divert_dial_socks_host(cancel, f->socks5, route_host, target, f->timeout_ms, err, errlen) :
         dial_addrport(target, cancel, now_ms() + f->timeout_ms, err, errlen);
     return stream->upstream == INVALID_SOCKET ? -1 : 0;
 }

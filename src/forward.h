@@ -13,7 +13,6 @@ typedef struct {
     char *socks5;
     DomainMatcher domains;
     int timeout_ms;
-    bool allow_unknown_direct;
     volatile LONG *debug_mode; /* Manager outlives its forwarding sessions. */
     DivertLogFn logger;
     void *logger_ctx;

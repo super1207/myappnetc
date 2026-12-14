@@ -70,6 +70,8 @@ Manager *manager_new(const char *config_path, char *err, size_t errlen) {
     sl_init(&m->logs);
     if (cfg.legacy_filters_cleared)
         append_log_locked(m, "旧版 IP/端口目标过滤已移除。请在“目标域名”中填写域名；留空则全部转发。");
+    if (cfg.fixed_options_ignored)
+        append_log_locked(m, "relay_port、windivert_priority、allow_unknown_direct 已改为内置固定值，配置中的旧值已忽略；保存配置后将自动清理。");
     return m;
 }
 
@@ -225,7 +227,7 @@ int manager_start(Manager *m, const UserConfig *cfg_in, char *err, size_t errlen
     }
     divert_config_init(&engine);
     sl_copy_into(&engine.apps, &cleaned.apps);
-    engine.relay_port = (uint16_t)cleaned.relay_port;
+    engine.relay_port = (uint16_t)MYAPPNET_RELAY_PORT;
     DomainMatcher matcher;
     memset(&matcher, 0, sizeof(matcher));
     sl_init(&matcher.exact);
@@ -249,7 +251,6 @@ int manager_start(Manager *m, const UserConfig *cfg_in, char *err, size_t errlen
     }
     Forwarder *handler = forwarder_new(cleaned.socks5, &matcher, 10 * 1000);
     handler->debug_mode = &m->debug_mode;
-    handler->allow_unknown_direct = cleaned.allow_unknown_direct;
     forwarder_set_logger(handler, manager_engine_log, m);
     domain_matcher_free(&matcher);
     char *runtime_dir = NULL;
@@ -261,13 +262,12 @@ int manager_start(Manager *m, const UserConfig *cfg_in, char *err, size_t errlen
     }
     DivertOptions opts;
     memset(&opts, 0, sizeof(opts));
-    opts.windivert_priority = (int16_t)cleaned.windivert_priority;
+    opts.windivert_priority = (int16_t)MYAPPNET_WINDIVERT_PRIORITY;
     opts.dll_dir = runtime_dir;
     opts.handler = forwarder_handle;
     opts.handler_ctx = handler;
     opts.logger = manager_engine_log;
     opts.logger_ctx = m;
-    uint16_t resolved_port = engine.relay_port;
     DivertProxy *proxy = divert_new(&engine, &opts, err, errlen);
     divert_config_free(&engine);
     if (!proxy) {
@@ -324,11 +324,7 @@ int manager_start(Manager *m, const UserConfig *cfg_in, char *err, size_t errlen
     m->status = MGR_STARTING;
     free(m->last_error);
     m->last_error = xstrdup("");
-    {
-        char *line = xasprintf("正在启动 WinDivert TCP 转发（中继端口 %u，SOCKS5 %s）。", resolved_port, cleaned.socks5);
-        append_log_locked(m, line);
-        free(line);
-    }
+    append_log_locked(m, "正在启动代理。");
     LeaveCriticalSection(&m->mu);
     return 0;
 

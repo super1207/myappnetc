@@ -7,11 +7,8 @@
 #include <ctype.h>
 #include <errno.h>
 
-#define DEFAULT_WINDIVERT_PRIORITY 100
-
 void user_config_init(UserConfig *c) {
     memset(c, 0, sizeof(*c));
-    c->windivert_priority = DEFAULT_WINDIVERT_PRIORITY;
     sl_init(&c->apps);
     sl_init(&c->domains);
     c->socks5 = xstrdup("127.0.0.1:7890");
@@ -30,12 +27,10 @@ void user_config_copy(UserConfig *dst, const UserConfig *src) {
     sl_copy_into(&dst->domains, &src->domains);
     free(dst->socks5);
     dst->socks5 = xstrdup(src->socks5 ? src->socks5 : "");
-    dst->windivert_priority = src->windivert_priority;
-    dst->relay_port = src->relay_port;
-    dst->allow_unknown_direct = src->allow_unknown_direct;
     dst->auto_start_proxy = src->auto_start_proxy;
     dst->dark_theme = src->dark_theme;
     dst->legacy_filters_cleared = src->legacy_filters_cleared;
+    dst->fixed_options_ignored = src->fixed_options_ignored;
 }
 void user_config_set_socks5(UserConfig *c, const char *s) {
     free(c->socks5);
@@ -71,16 +66,9 @@ static int cmp_qsort(const void *a, const void *b) {
 
 int validate_user_config(UserConfig *cfg, char *err, size_t errlen) {
     cfg->legacy_filters_cleared = false;
+    cfg->fixed_options_ignored = false;
     user_config_clean(cfg);
-    if (cfg->windivert_priority < -30000 || cfg->windivert_priority > 30000) {
-        set_err(err, errlen, "windivert_priority 必须是 -30000 到 30000 之间的整数");
-        return -1;
-    }
-    if (cfg->relay_port < 0 || cfg->relay_port > 65535) {
-        set_err(err, errlen, "本地中继端口必须在 1-65535 之间；留空则自动选择");
-        return -1;
-    }
-    if (divert_validate_endpoints(&cfg->apps, cfg->socks5, (uint16_t)cfg->relay_port, err, errlen))
+    if (divert_validate_endpoints(&cfg->apps, cfg->socks5, (uint16_t)MYAPPNET_RELAY_PORT, err, errlen))
         return -1;
     for (size_t i = 0; i < cfg->domains.len; i++) {
         char derr[512];
@@ -183,6 +171,7 @@ int load_user_config(const char *path, UserConfig *out, char *err, size_t errlen
     free(cfg.socks5);
     cfg.socks5 = xstrdup("");
     bool legacy = false;
+    bool fixed_ignored = false;
     int rc = 0;
     if (root->type == J_NULL) {
         /* Go: null into struct is a no-op */
@@ -190,7 +179,13 @@ int load_user_config(const char *path, UserConfig *out, char *err, size_t errlen
         set_err(err, errlen, "解析配置文件失败：json: cannot unmarshal into UserConfig");
         rc = -1;
     } else {
-        static const char *allowed[] = {"apps", "socks5", "domains", "relay_port", "windivert_priority", "theme", "auto_start_proxy", "allow_unknown_direct", "target_ips", "target_ports"};
+        static const char *allowed[] = {
+            "apps", "socks5", "domains", "theme", "auto_start_proxy",
+            /* Accepted for backward compatibility, but ignored: the values are fixed in code. */
+            "relay_port", "windivert_priority", "allow_unknown_direct",
+            /* Legacy target filtering was removed. */
+            "target_ips", "target_ports"
+        };
         for (size_t i = 0; i < root->plen && rc == 0; i++) {
             bool known = false;
             for (size_t k = 0; k < sizeof(allowed) / sizeof(allowed[0]); k++)
@@ -223,43 +218,16 @@ int load_user_config(const char *path, UserConfig *out, char *err, size_t errlen
                 rc = -1;
             }
         }
-        if (rc == 0 && (v = json_obj_get_fold(root, "relay_port")) != NULL && v->type != J_NULL) {
-            if (v->type != J_NUMBER) {
-                set_err(err, errlen, "解析配置文件失败：json: cannot unmarshal into int");
-                rc = -1;
-            } else {
-                const char *raw = v->string;
-                const char *q = raw;
-                if (*q == '-') q++;
-                bool ok = *q != 0;
-                for (; *q; q++) if (!isdigit((unsigned char)*q)) ok = false;
-                if (!ok) {
-                    set_err(err, errlen, "解析配置文件失败：json: cannot unmarshal number %s into int", raw);
-                    rc = -1;
-                } else {
-                    cfg.relay_port = strtoll(raw, NULL, 10);
-                }
-            }
-        }
-        if (rc == 0 && (v = json_obj_get_fold(root, "windivert_priority")) != NULL) {
-            char *priority_end = NULL;
-            long priority = v->type == J_NUMBER ? strtol(v->string, &priority_end, 10) : 0;
-            if (!priority_end || *priority_end || priority < -30000 || priority > 30000) {
-                set_err(err, errlen, "windivert_priority 必须是 -30000 到 30000 之间的整数");
-                rc = -1;
-            } else cfg.windivert_priority = (int)priority;
+        if (rc == 0) {
+            fixed_ignored = json_obj_get_fold(root, "relay_port") != NULL ||
+                            json_obj_get_fold(root, "windivert_priority") != NULL ||
+                            json_obj_get_fold(root, "allow_unknown_direct") != NULL;
         }
         if (rc == 0 && (v = json_obj_get_fold(root, "auto_start_proxy")) != NULL) {
             if (v->type != J_BOOL) {
                 set_err(err, errlen, "auto_start_proxy 必须是布尔值");
                 rc = -1;
             } else cfg.auto_start_proxy = v->boolean;
-        }
-        if (rc == 0 && (v = json_obj_get_fold(root, "allow_unknown_direct")) != NULL) {
-            if (v->type != J_BOOL) {
-                set_err(err, errlen, "allow_unknown_direct must be a boolean");
-                rc = -1;
-            } else cfg.allow_unknown_direct = v->boolean;
         }
         if (rc == 0 && (v = json_obj_get_fold(root, "theme")) != NULL) {
             if (v->type == J_STRING) {
@@ -300,6 +268,7 @@ int load_user_config(const char *path, UserConfig *out, char *err, size_t errlen
         return -1;
     }
     cfg.legacy_filters_cleared = legacy;
+    cfg.fixed_options_ignored = fixed_ignored;
     user_config_clean(&cfg);
     *out = cfg;
     return 0;
@@ -365,13 +334,7 @@ int save_user_config(const char *path, const UserConfig *cfg_in, char *err, size
         sb_puts(&b, ",\n  \"domains\": ");
         json_write_string_array(&b, &cfg.domains, true);
     }
-    if (cfg.relay_port != 0) {
-        sb_printf(&b, ",\n  \"relay_port\": %lld", cfg.relay_port);
-    }
-    if (cfg.windivert_priority != DEFAULT_WINDIVERT_PRIORITY)
-        sb_printf(&b, ",\n  \"windivert_priority\": %d", cfg.windivert_priority);
     if (cfg.auto_start_proxy) sb_puts(&b, ",\n  \"auto_start_proxy\": true");
-    if (cfg.allow_unknown_direct) sb_puts(&b, ",\n  \"allow_unknown_direct\": true");
     if (cfg.dark_theme) {
         sb_puts(&b, ",\n  \"theme\": \"dark\"");
     }
