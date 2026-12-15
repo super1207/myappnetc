@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <iphlpapi.h>
 
+enum { OWNER_NOT_FOUND = -2 };
+
 /* ---- findOwner (pure) ---- */
 static uint16_t be16(const uint8_t *p) { return (uint16_t)((p[0] << 8) | p[1]); }
 static uint32_t le32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
@@ -35,7 +37,7 @@ int divert_find_owner(const uint8_t *table, size_t len, int row_size,
     addrport_format(&key->local, ls, sizeof(ls));
     addrport_format(&key->remote, rs, sizeof(rs));
     set_err(err, errlen, "TCP owner not available for %s -> %s", ls, rs);
-    return -1;
+    return OWNER_NOT_FOUND;
 }
 
 /* ---- connectionOwner via GetExtendedTcpTable ---- */
@@ -58,7 +60,7 @@ static int connection_owner(OwnerTable *table, const DivertTuple *key, uint32_t 
     if (!table->length || observed == table->generation) {
         InterlockedIncrement(&table->generation);
         table->length = 0;
-        for (int attempt = 0; attempt < 4; attempt++) {
+        for (;;) {
             DWORD size = table->capacity;
             DWORD status = GetExtendedTcpTable(table->bytes, &size, FALSE,
                 v6 ? AF_INET6 : AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
@@ -70,8 +72,8 @@ static int connection_owner(OwnerTable *table, const DivertTuple *key, uint32_t 
                 set_err_win32(err, errlen, "query TCP owners: ", status);
                 goto done;
             }
-            if (size < 4 || size > 64u * 1024 * 1024) break;
-            table->capacity = size + 4096;
+            if (size <= table->capacity) break;
+            table->capacity = size <= MAXDWORD - 4096 ? size + 4096 : size;
             table->bytes = xrealloc(table->bytes, table->capacity);
         }
         if (!table->length) {
@@ -100,7 +102,9 @@ struct DivertProcessMatcher {
     void *select_ctx;
     uint32_t self_pid;
     OwnerTable tables[2];
-    CacheEntry cache[256];
+    CacheEntry *cache;
+    size_t cache_cap;
+    int64_t next_sweep;
     size_t cache_len;
 };
 
@@ -125,6 +129,7 @@ static void cache_drop_all(DivertProcessMatcher *m) {
 void divert_matcher_free(DivertProcessMatcher *m) {
     if (!m) return;
     cache_drop_all(m);
+    free(m->cache);
     for (int i = 0; i < 2; i++) {
         DeleteCriticalSection(&m->tables[i].mu);
         free(m->tables[i].bytes);
@@ -151,7 +156,16 @@ int divert_matcher_matches(DivertProcessMatcher *m, const DivertTuple *key,
     *app_out = NULL;
     uint32_t pid = 0;
     OwnerTable *table = &m->tables[key->local.addr.family == 6 ? 1 : 0];
-    if (connection_owner(table, key, &pid, err, errlen) != 0) return -1;
+    int rc = connection_owner(table, key, &pid, err, errlen);
+    if (rc == OWNER_NOT_FOUND && key->remote.port == 53) return 0;
+    if (rc != 0) return -1;
+    return divert_match_pid(m, key, pid, route_out, app_out, err, errlen);
+}
+
+int divert_match_pid(DivertProcessMatcher *m, const DivertTuple *key, uint32_t pid,
+                     char **route_out, char **app_out, char *err, size_t errlen) {
+    *route_out = NULL;
+    *app_out = NULL;
     if (pid == m->self_pid) {
         *route_out = xstrdup("");
         return 0;
@@ -175,8 +189,11 @@ int divert_matcher_matches(DivertProcessMatcher *m, const DivertTuple *key,
     }
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
     if (!h) {
-        set_err_win32(err, errlen, "", GetLastError());
+        DWORD gle = GetLastError();
         LeaveCriticalSection(&m->mu);
+        // Access denied is a silent direct decision, with no route or app.
+        if (gle == ERROR_ACCESS_DENIED) return 0;
+        set_err_win32(err, errlen, "", gle);
         return -1;
     }
     WCHAR namebuf[32768];
@@ -184,14 +201,16 @@ int divert_matcher_matches(DivertProcessMatcher *m, const DivertTuple *key,
     if (!QueryFullProcessImageNameW(h, 0, namebuf, &sz)) {
         DWORD gle = GetLastError();
         CloseHandle(h);
-        set_err_win32(err, errlen, "", gle);
         LeaveCriticalSection(&m->mu);
+        if (gle == ERROR_ACCESS_DENIED) return 0;
+        set_err_win32(err, errlen, "", gle);
         return -1;
     }
     if (sz >= 32768) sz = 32767;
     namebuf[sz] = 0;
     char *path = wide_to_utf8(namebuf);
-    if (m->cache_len >= 256) {
+    if (now >= m->next_sweep) {
+        m->next_sweep = now + 1000;
         for (size_t i = 0; i < m->cache_len;) {
             if (now >= m->cache[i].expires_ms) {
                 CloseHandle(m->cache[i].handle);
@@ -202,7 +221,11 @@ int divert_matcher_matches(DivertProcessMatcher *m, const DivertTuple *key,
         }
     }
     select_process_route(m, path, &key->remote, route_out, app_out);
-    if (m->cache_len < 256) {
+    if (m->cache_len == m->cache_cap) {
+        m->cache_cap = m->cache_cap ? m->cache_cap * 2 : 32;
+        m->cache = xrealloc(m->cache, m->cache_cap * sizeof(*m->cache));
+    }
+    {
         /* ownership of path moves into the cache; never freed by the caller */
         CacheEntry *e = &m->cache[m->cache_len++];
         e->pid = pid;
@@ -210,9 +233,6 @@ int divert_matcher_matches(DivertProcessMatcher *m, const DivertTuple *key,
         e->path = path;
         e->expires_ms = now + 60 * 1000;
         e->used = true;
-    } else {
-        CloseHandle(h);
-        free(path);
     }
     LeaveCriticalSection(&m->mu);
     return 0;

@@ -21,19 +21,14 @@ typedef struct DivertConfig {
     char *socks5;
     uint16_t relay_port;         /* 0 -> 34010 in New/LoadConfig normalization */
     int connect_timeout_seconds; /* 0 -> 10 */
-    int max_connections;         /* 0 -> 4096 */
 } DivertConfig;
 
 typedef struct DivertProxy DivertProxy;
 
-/* Successful setup transfers the upstream socket and optional owned prefix. */
+/* Successful setup transfers the upstream socket. */
 typedef struct {
     SOCKET upstream;
-    bool proxied;
     const char *app; /* Borrowed from the claimed flow until relay_close. */
-    char *host; /* Owned until relay_close, including failed setup. */
-    uint8_t *prefix;
-    size_t len;
 } DivertStream;
 typedef int (*DivertHandlerFn)(void *ctx, HANDLE cancel_event, SOCKET conn,
                                const AddrPort *target, DivertStream *stream,

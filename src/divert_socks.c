@@ -14,7 +14,7 @@ static void format_byte_slice(char *out, size_t outlen, const uint8_t *b, size_t
     free(s);
 }
 
-SOCKET divert_dial_socks_host(HANDLE cancel_event, const char *socks5, const char *host,
+static SOCKET request(AddrPort *bound, HANDLE cancel_event, const char *socks5,
                            const AddrPort *target, int timeout_ms, char *err, size_t errlen) {
     AddrPort proxy_ap;
     if (!addrport_parse(socks5, &proxy_ap)) {
@@ -37,28 +37,10 @@ SOCKET divert_dial_socks_host(HANDLE cancel_event, const char *socks5, const cha
             break;
         }
         StrBuf req; sb_init(&req);
-        sb_putn(&req, "\x05\x01\x00", 3);
-        IpAddr host_ip;
-        bool host_is_ip = host && *host && ip_parse(host, &host_ip);
-        if (host_is_ip) {
-            IpAddr u = ip_unmap(&host_ip);
-            sb_putc(&req, u.family == 4 ? 1 : 4);
-            sb_putn(&req, u.bytes, u.family == 4 ? 4 : 16);
-        } else if (host && *host) {
-            size_t hl = strlen(host);
-            if (hl > 255) {
-                set_err(err, errlen, "目标域名过长");
-                sb_free(&req);
-                break;
-            }
-            sb_putc(&req, 3);
-            sb_putc(&req, (char)hl);
-            sb_puts(&req, host);
-        } else {
-            IpAddr u = ip_unmap(&target->addr);
-            sb_putc(&req, u.family == 4 ? 1 : 4);
-            sb_putn(&req, u.bytes, u.family == 4 ? 4 : 16);
-        }
+        sb_putn(&req, bound ? "\x05\x03\x00" : "\x05\x01\x00", 3);
+        IpAddr u = ip_unmap(&target->addr);
+        sb_putc(&req, u.family == 4 ? 1 : 4);
+        sb_putn(&req, u.bytes, u.family == 4 ? 4 : 16);
         sb_putc(&req, (char)(target->port >> 8));
         sb_putc(&req, (char)(target->port & 0xFF));
         int wrc = sock_write_full_deadline(conn, req.data, req.len, cancel_event, deadline, err, errlen);
@@ -69,7 +51,7 @@ SOCKET divert_dial_socks_host(HANDLE cancel_event, const char *socks5, const cha
         if (h[0] != 5 || h[1] != 0 || h[2] != 0) {
             char bs[64];
             format_byte_slice(bs, sizeof(bs), h, 4);
-            set_err(err, errlen, "SOCKS5 CONNECT failed, reply %s", bs);
+            set_err(err, errlen, "SOCKS5 %s failed, reply %s", bound ? "UDP ASSOCIATE" : "CONNECT", bs);
             break;
         }
         int n = 0;
@@ -93,6 +75,19 @@ SOCKET divert_dial_socks_host(HANDLE cancel_event, const char *socks5, const cha
                 remain -= chunk;
             }
             if (bad) break;
+            if (bound) {
+                if (h[3] == 3) {
+                    set_err(err, errlen, "UDP relay requires a numeric address");
+                    break;
+                }
+                bound->addr = n == 4 ? ip_from_v4(discard) : ip_from_v6(discard);
+                if (ip_is_unspecified(&bound->addr)) bound->addr = proxy_ap.addr;
+                bound->port = (uint16_t)((discard[n] << 8) | discard[n + 1]);
+                if (!ip_is_loopback(&bound->addr) || !bound->port) {
+                    set_err(err, errlen, "invalid local UDP relay address");
+                    break;
+                }
+            }
         }
         succeeded = true;
     } while (0);
@@ -104,7 +99,13 @@ SOCKET divert_dial_socks_host(HANDLE cancel_event, const char *socks5, const cha
     return conn;
 }
 
-SOCKET divert_dial_socks(HANDLE cancel_event, const char *proxy, const AddrPort *target,
+SOCKET divert_dial_socks(HANDLE cancel, const char *proxy, const AddrPort *target,
                          int timeout_ms, char *err, size_t errlen) {
-    return divert_dial_socks_host(cancel_event, proxy, NULL, target, timeout_ms, err, errlen);
+    return request(NULL, cancel, proxy, target, timeout_ms, err, errlen);
+}
+
+SOCKET divert_associate(HANDLE cancel, const char *proxy, AddrPort *relay, char *err, size_t len) {
+    AddrPort any = {0};
+    any.addr.family = 4;
+    return request(relay, cancel, proxy, &any, 3000, err, len);
 }

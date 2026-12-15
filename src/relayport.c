@@ -1,36 +1,6 @@
 #include "relayport.h"
 #include "sockutil.h"
 #include <string.h>
-#include <ctype.h>
-#include <stdio.h>
-#include <stdlib.h>
-
-int parse_relay_port(const char *text_in, long long *out, char *err, size_t errlen) {
-    char *text = trim_space(text_in);
-    if (!*text) {
-        free(text);
-        *out = 0;
-        return 0;
-    }
-    /* strconv.Atoi semantics: optional sign, digits only */
-    const char *p = text;
-    if (*p == '+' || *p == '-') p++;
-    bool ok = *p != 0;
-    for (; *p; p++) if (!isdigit((unsigned char)*p)) ok = false;
-    long v = ok ? strtol(text, NULL, 10) : 0;
-    free(text);
-    if (!ok || v < 1 || v > 65535) {
-        set_err(err, errlen, "本地中继端口必须是 1-65535 的数字；留空则自动选择");
-        return -1;
-    }
-    *out = v;
-    return 0;
-}
-
-void relay_port_text(long long port, char *out, size_t outlen) {
-    if (port == 0) snprintf(out, outlen, "");
-    else snprintf(out, outlen, "%lld", port);
-}
 
 static int try_bind_port(int family, uint16_t port, uint16_t *actual_port, char *err, size_t errlen) {
     SOCKET s = socket(family, SOCK_STREAM, IPPROTO_TCP);

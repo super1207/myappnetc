@@ -22,14 +22,13 @@
 extern HINSTANCE g_hInstance;
 
 #define IDI_APPICON_RES 1
-#define APP_VERSION L"v1.4.0"
+#define APP_VERSION L"v1.5.0"
 
 /* Control ids (parent chain mirrors Walk: main window -> clientComposite ->
  * group/composite containers -> real Win32 controls). */
 #define IDC_APPS_EDIT 1002
 #define IDC_CHOOSE_EXE 1003
 #define IDC_SOCKS_EDIT 1004
-#define IDC_DOMAINS_EDIT 1006
 #define IDC_SAVE_BUTTON 1007
 #define IDC_START_BUTTON 1008
 #define IDC_THEME_BUTTON 1009
@@ -42,7 +41,6 @@ extern HINSTANCE g_hInstance;
 #define IDC_ICON_STATIC 1017
 #define IDC_APPS_HINT_STATIC 1018
 #define IDC_CREDIT_STATIC 1020
-#define IDC_DOMAINS_HINT_STATIC 1021
 #define IDC_SEPARATOR 1023
 
 #define EDIT_DARK_BACKGROUND RGB(0x16, 0x19, 0x20)
@@ -56,8 +54,6 @@ extern HINSTANCE g_hInstance;
 #define IDC_APPS_ROW 2012
 #define IDC_PROXY_GROUPBOX 2020
 #define IDC_PROXY_COMPOSITE 2021
-#define IDC_DOMAINS_GROUPBOX 2030
-#define IDC_DOMAINS_COMPOSITE 2031
 #define IDC_BUTTONS_ROW 2040
 #define IDC_LOGS_GROUPBOX 2050
 #define IDC_LOGS_COMPOSITE 2051
@@ -102,9 +98,6 @@ static const LocalizeEntry kLocalize[] = {
     {"apps must contain executable names or full paths, without wildcards", "应用程序请填写 exe 文件名或完整路径，不支持通配符。"},
     {"socks5 must be a numeric loopback ip:port", "SOCKS5 地址应填写本机回环 IP 和端口，例如 127.0.0.1:7890。"},
     {"specify either socks5 or handler, not both", "内部配置错误：转发方式不能同时指定 SOCKS5 和自定义处理器。"},
-    {"please enter a complete domain", "域名格式无效；请输入完整域名，不要填写 URL、端口或通配符。"},
-    {"domain format is invalid", "域名格式无效，请检查域名各段。"},
-    {"domain must use ascii", "域名请使用 ASCII、数字、连字符或 punycode 格式。"},
     {"socks5 server must accept noauth", "本机 SOCKS5 服务未接受无认证连接，请检查代理地址、端口和认证设置。"},
     {"socks5 connect failed", "SOCKS5 代理无法连接目标地址。"},
     {"invalid socks5 address type", "SOCKS5 代理返回了不支持的地址类型。"},
@@ -161,7 +154,6 @@ typedef struct {
     bool status_error;
     HWND apps_edit;
     HWND socks_edit;
-    HWND domains_edit;
     HWND logs_edit;
     HWND start_button;
     HWND choose_button;
@@ -182,8 +174,6 @@ typedef struct {
     HWND credit_static;
     HWND config_static;
     HWND icon_static;
-    DWORD last_logo_click;
-    unsigned logo_clicks;
     HWND traffic;
     uint64_t last_bytes[2];
     ULONGLONG rate_time;
@@ -196,11 +186,9 @@ typedef struct {
     DWORD *logo_frame;
     int logo_size;
     HWND apps_hint_static;
-    HWND domains_hint_static;
     HWND separator;
     HWND apps_groupbox_btn;
     HWND proxy_groupbox_btn;
-    HWND domains_groupbox_btn;
     HWND logs_groupbox_btn;
     /* container windows (Walk composite wrappers) */
     HWND root_composite;
@@ -211,8 +199,6 @@ typedef struct {
     HWND apps_row;
     HWND proxy_groupbox;
     HWND proxy_composite;
-    HWND domains_groupbox;
-    HWND domains_composite;
     HWND buttons_row;
     HWND logs_groupbox;
     HWND logs_composite;
@@ -235,7 +221,6 @@ typedef struct {
     COLORREF status_color;
     bool exiting;
     bool tray_added;
-    WCHAR *prev_log_text;
     HWND prev_focus;
     int dpi;
     WLItem *layout_root;
@@ -489,7 +474,7 @@ static void theme_set_edit(HWND h, bool dark) {
 }
 
 static void theme_update_edit_controls(Gui *g) {
-    HWND edits[] = {g->apps_edit, g->socks_edit, g->domains_edit, g->logs_edit};
+    HWND edits[] = {g->apps_edit, g->socks_edit, g->logs_edit};
     for (size_t i = 0; i < ARRAYSIZE(edits); i++)
         theme_set_edit(edits[i], g->dark);
 }
@@ -656,7 +641,7 @@ static HWND make_edit(HWND parent, int id, HFONT font, DWORD style, DWORD ex) {
                              0, 0, 0, 0, parent, (HMENU)(INT_PTR)id, g_hInstance, NULL);
     theme_set_edit(h, g_dark_scrollbar_theme);
     if (h && font) SendMessageW(h, WM_SETFONT, (WPARAM)font, TRUE);
-    if (h) SendMessageW(h, EM_SETLIMITTEXT, 1000000, 0);
+    if (h) SendMessageW(h, EM_SETLIMITTEXT, 0, 0);
     if (h) {
         WNDPROC previous = (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC,
                                                        (LONG_PTR)edit_theme_proc);
@@ -896,62 +881,16 @@ static void read_config_from_ui(Gui *g, UserConfig *out) {
     free(socks_u);
     free(out->socks5);
     out->socks5 = t;
-    WCHAR *dom_w = get_text_wide(g->domains_edit);
-    char *dom_u = wide_to_utf8(dom_w);
-    free(dom_w);
-    StrList doms = split_lines_clean(dom_u);
-    free(dom_u);
-    sl_free(&out->domains);
-    out->domains = doms;
 }
 
 static void refresh_state_ui(Gui *g, const ManagerState *state);
-
-static INT_PTR CALLBACK saved_dialog_proc(HWND dialog, UINT msg, WPARAM wp, LPARAM lp) {
-    Gui *g = (Gui *)GetWindowLongPtrW(dialog, DWLP_USER);
-    if (msg == WM_INITDIALOG) {
-        g = (Gui *)lp;
-        SetWindowLongPtrW(dialog, DWLP_USER, lp);
-        theme_window_titlebar(g, dialog);
-        SendDlgItemMessageW(dialog, 302, WM_SETFONT, (WPARAM)g->font_bold, FALSE);
-        SendDlgItemMessageW(dialog, IDOK, WM_SETFONT, (WPARAM)g->font_bold, FALSE);
-        return TRUE;
-    }
-    if (!g) return FALSE;
-    switch (msg) {
-    case WM_CTLCOLORDLG:
-        return (INT_PTR)theme_bg_brush(g);
-    case WM_CTLCOLORSTATIC:
-        SetBkMode((HDC)wp, TRANSPARENT);
-        SetTextColor((HDC)wp, g->dark ? RGB(232,234,239) : RGB(29,39,53));
-        return (INT_PTR)theme_bg_brush(g);
-    case WM_DRAWITEM:
-        return SendMessageW(g->hwnd, WM_DRAWITEM, wp, lp);
-    case WM_COMMAND:
-        if (LOWORD(wp) != IDOK && LOWORD(wp) != IDCANCEL) return FALSE;
-        EndDialog(dialog, LOWORD(wp));
-        return TRUE;
-    case WM_CLOSE:
-        EndDialog(dialog, IDCANCEL);
-        return TRUE;
-    }
-    return FALSE;
-}
 
 static void do_save(Gui *g) {
     UserConfig cfg;
     char err[2048];
     read_config_from_ui(g, &cfg);
-    if (manager_save(g->mgr, &cfg, err, sizeof(err)) != 0) {
-        user_config_free(&cfg);
-        show_error_box(g, err);
-        return;
-    }
+    (void)manager_save(g->mgr, &cfg, true, err, sizeof(err));
     user_config_free(&cfg);
-    if (DialogBoxParamW(g_hInstance, MAKEINTRESOURCEW(301), g->hwnd,
-                        saved_dialog_proc, (LPARAM)g) == -1) {
-        show_info_box(g, "MyAppNet", "配置已保存。代理运行中时，请停止后重新启动以应用更改。");
-    }
 }
 
 /* Keep native checkbox input, keyboard and accessibility semantics. */
@@ -1030,7 +969,7 @@ static void change_startup(Gui *g, int id) {
         UserConfig cfg;
         read_config_from_ui(g, &cfg);
         cfg.auto_start_proxy = Button_GetCheck(g->proxy_check) == BST_CHECKED;
-        if (manager_save(g->mgr, &cfg, err, sizeof(err)) == 0) g->auto_start_proxy = cfg.auto_start_proxy;
+        if (manager_save(g->mgr, &cfg, false, err, sizeof(err)) == 0) g->auto_start_proxy = cfg.auto_start_proxy;
         else {
             Button_SetCheck(g->proxy_check, g->auto_start_proxy ? BST_CHECKED : BST_UNCHECKED);
             show_error_box(g, err);
@@ -1301,7 +1240,7 @@ static void do_toggle_theme(Gui *g) {
     state.config.dark_theme = g->dark;
     char serr[512];
     serr[0] = 0;
-    (void)manager_save(g->mgr, &state.config, serr, sizeof(serr));
+    (void)manager_save(g->mgr, &state.config, false, serr, sizeof(serr));
     theme_apply_system_mode(g->dark);
     theme_update_edit_controls(g);
     theme_apply_titlebar(g);
@@ -1316,19 +1255,19 @@ static void poll_tick(Gui *g) {
     ManagerState state;
     manager_state(g->mgr, &state);
     refresh_state_ui(g, &state);
-    char *joined = join_logs_utf8(&state.logs);
-    WCHAR *joined_w = utf8_to_wide(joined);
-    free(joined);
-    if (!g->prev_log_text || wcscmp(g->prev_log_text, joined_w) != 0) {
-        SetWindowTextW(g->logs_edit, joined_w);
-        int len = (int)wcslen(joined_w);
-        SendMessageW(g->logs_edit, EM_SETSEL, len, len);
+    StrList logs = manager_take_logs(g->mgr);
+    if (logs.len) {
+        char *joined = join_logs_utf8(&logs);
+        WCHAR *text = utf8_to_wide(joined);
+        int end = GetWindowTextLengthW(g->logs_edit);
+        SendMessageW(g->logs_edit, EM_SETSEL, end, end);
+        if (end) SendMessageW(g->logs_edit, EM_REPLACESEL, FALSE, (LPARAM)L"\r\n");
+        SendMessageW(g->logs_edit, EM_REPLACESEL, FALSE, (LPARAM)text);
         SendMessageW(g->logs_edit, EM_SCROLLCARET, 0, 0);
-        free(g->prev_log_text);
-        g->prev_log_text = joined_w;
-    } else {
-        free(joined_w);
+        free(text);
+        free(joined);
     }
+    sl_free(&logs);
     manager_state_free(&state);
 }
 
@@ -1372,7 +1311,7 @@ static WLItem *build_layout_tree(Gui *g) {
     WLItem *title = wl_static(L"MyAppNet", g->font_title, ALIGN_H_NEAR_V_CENTER, dpi);
     wl_bind(title, g->title_static);
     wl_item_add(titlebox, title);
-    WLItem *subtitle = wl_static(L"按应用与域名转发 TCP 流量", g->font_normal, ALIGN_H_NEAR_V_CENTER, dpi);
+    WLItem *subtitle = wl_static(L"按应用转发 TCP 和 UDP 流量", g->font_normal, ALIGN_H_NEAR_V_CENTER, dpi);
     wl_bind(subtitle, g->subtitle_static);
     wl_item_add(titlebox, subtitle);
     WLItem *credit = wl_static(L"by super1207 · " APP_VERSION, g->font_link, ALIGN_H_NEAR_V_CENTER, dpi);
@@ -1429,23 +1368,6 @@ static WLItem *build_layout_tree(Gui *g) {
         wl_item_add(proxy_gb->children_box, socks_edit);
     }
     wl_item_add(root, proxy_gb);
-
-    /* domains groupbox */
-    WLItem *dom_gb = wl_groupbox(L"目标域名（可选）", g->font_bold, dpi, m12, 5);
-    wl_bind(dom_gb, g->domains_groupbox);
-    wl_bind(dom_gb->children_box, g->domains_composite);
-    dom_gb->extra_hwnd = g->domains_groupbox_btn;
-    {
-        WLItem *hint = wl_static(L"每行一个域名，例如 api.example.com；*.example.com 仅匹配子域名。留空则全部转发。",
-                                 g->font_bold, ALIGN_H_NEAR_V_CENTER, dpi);
-        wl_bind(hint, g->domains_hint_static);
-        wl_item_add(dom_gb->children_box, hint);
-        WLItem *edit = wl_textedit(g->domains_edit, g->font_bold, dpi, L"");
-        edit->min_size = wlsize(0, wl_int_from_96dpi(64, dpi));
-        wl_bind(edit, g->domains_edit);
-        wl_item_add(dom_gb->children_box, edit);
-    }
-    wl_item_add(root, dom_gb);
 
     WLMargins action_margins = {9, 3, 9, 3};
     WLItem *buttons = wl_box(0, action_margins, 8);
@@ -1868,8 +1790,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetTextColor(hdc, g->dark ? RGB(0x5B, 0xA8, 0xFF) : RGB(0x1A, 0x6F, 0xC9));
         else if (id == IDC_CONFIG_STATIC)
             SetTextColor(hdc, g->dark ? RGB(0xA8, 0xB3, 0xC5) : RGB(0x8A, 0x96, 0xA6));
-        else if (id == IDC_SUBTITLE_STATIC || id == IDC_APPS_HINT_STATIC ||
-                 id == IDC_DOMAINS_HINT_STATIC)
+        else if (id == IDC_SUBTITLE_STATIC || id == IDC_APPS_HINT_STATIC)
             SetTextColor(hdc, g->dark ? RGB(0x9A, 0xA5, 0xB5) : RGB(0x76, 0x83, 0x95));
         else SetTextColor(hdc, g->dark ? RGB(0xE8, 0xEA, 0xEF) : RGB(0, 0, 0));
         return (LRESULT)theme_bg_brush(g);
@@ -2086,7 +2007,7 @@ static bool create_controls(Gui *g, const ManagerState *initial, char *err, size
                                      0, 0, 0, 0, g->header_composite,
                                      (HMENU)(INT_PTR)IDC_ICON_STATIC, g_hInstance, g);
     g->title_static = make_static(g->title_composite, IDC_TITLE_STATIC, L"MyAppNet", g->font_title, SS_OWNERDRAW);
-    g->subtitle_static = make_static(g->title_composite, IDC_SUBTITLE_STATIC, L"按应用与域名转发 TCP 流量", g->font_normal, 0);
+    g->subtitle_static = make_static(g->title_composite, IDC_SUBTITLE_STATIC, L"按应用转发 TCP 和 UDP 流量", g->font_normal, 0);
     g->credit_static = make_static(g->title_composite, IDC_CREDIT_STATIC, L"by super1207 · " APP_VERSION, g->font_link, 0);
     g->traffic = make_static(g->header_composite, IDC_TRAFFIC, L"", g->font_bold, SS_OWNERDRAW);
     g->status_static = make_static(g->header_composite, IDC_STATUS_STATIC, L"已停止", g->font_status, SS_OWNERDRAW);
@@ -2110,13 +2031,6 @@ static bool create_controls(Gui *g, const ManagerState *initial, char *err, size
     SendMessageW(g->socks_edit, EM_SETCUEBANNER, TRUE, (LPARAM)L"127.0.0.1:7890");
     set_text_utf8(g->socks_edit, initial->config.socks5);
 
-    g->domains_groupbox = make_groupbox(g->root_composite, IDC_DOMAINS_GROUPBOX, L"目标域名（可选）", g->font_bold, &g->domains_groupbox_btn);
-    g->domains_composite = make_container(g->domains_groupbox, IDC_DOMAINS_COMPOSITE);
-    g->domains_hint_static = make_static(g->domains_composite, IDC_DOMAINS_HINT_STATIC,
-        L"每行一个域名，例如 api.example.com；*.example.com 仅匹配子域名。留空则全部转发。", g->font_bold, 0);
-    g->domains_edit = make_edit(g->domains_composite, IDC_DOMAINS_EDIT, g->font_bold,
-                                ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL, WS_EX_CLIENTEDGE);
-    set_edit_from_list(g->domains_edit, &initial->config.domains);
 
     g->buttons_row = make_container(g->root_composite, IDC_BUTTONS_ROW);
     g->save_button = make_button(g->buttons_row, IDC_SAVE_BUTTON, L"保存配置", g->font_bold);
@@ -2147,7 +2061,7 @@ static bool create_controls(Gui *g, const ManagerState *initial, char *err, size
      * the whole tree exists. */
     {
         HWND frames[] = {g->apps_groupbox_btn, g->proxy_groupbox_btn,
-                         g->domains_groupbox_btn, g->logs_groupbox_btn};
+                         g->logs_groupbox_btn};
         for (size_t i = 0; i < ARRAYSIZE(frames); i++) {
             if (frames[i])
                 SetWindowPos(frames[i], HWND_BOTTOM, 0, 0, 0, 0,
@@ -2162,7 +2076,7 @@ static bool create_controls(Gui *g, const ManagerState *initial, char *err, size
  * (reversed) Z order. */
 static void gui_cycle_focus(Gui *g, bool backward) {
     HWND order[] = {g->apps_edit, g->choose_button, g->socks_edit,
-                    g->domains_edit, g->logon_check, g->proxy_check, g->save_button,
+                    g->logon_check, g->proxy_check, g->save_button,
                     g->start_button, g->theme_button, g->logs_edit};
     int n = (int)ARRAYSIZE(order);
     HWND focus = GetFocus();
@@ -2426,23 +2340,7 @@ int run_desktop(Manager *mgr, bool tray_start, char *err, size_t errlen) {
                 }
             }
         }
-        if (msg.message == WM_LBUTTONDOWN && msg.hwnd != g.icon_static)
-            g.logo_clicks = 0;
         if (msg.message == WM_LBUTTONDOWN && is_drag_surface(&g, msg.hwnd)) {
-            if (msg.hwnd == g.icon_static) {
-                if (!DragDetect(msg.hwnd, msg.pt)) {
-                    if (msg.time - g.last_logo_click > GetDoubleClickTime()) g.logo_clicks = 0;
-                    g.last_logo_click = msg.time;
-                    if (++g.logo_clicks == 5) {
-                        g.logo_clicks = 0;
-                        bool debug = manager_toggle_debug(g.mgr);
-                        SetWindowTextW(g.subtitle_static, debug ? L"调试模式 · 识别首包域名"
-                                                               : L"按应用与域名转发 TCP 流量");
-                    }
-                    continue;
-                }
-                g.logo_clicks = 0;
-            }
             ReleaseCapture();
             SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(msg.pt.x, msg.pt.y));
             continue;
@@ -2477,7 +2375,6 @@ int run_desktop(Manager *mgr, bool tray_start, char *err, size_t errlen) {
     if (g.app_icon && g.app_icon != g.app_icon_large)
         DestroyIcon(g.app_icon);
     if (g.app_icon_large) DestroyIcon(g.app_icon_large);
-    free(g.prev_log_text);
     if (rc != 0) {
         set_err(err, errlen, "停止代理超时：%s", serr);
         return -1;

@@ -21,17 +21,16 @@ typedef struct {
     char *last_error;     /* owned */
     UserConfig config;    /* cleaned copy (owned) */
     char *config_path;    /* owned */
-    StrList logs;         /* owned copies */
 } ManagerState;
 
 Manager *manager_new(const char *config_path, char *err, size_t errlen);
 void manager_free(Manager *m);
-int manager_save(Manager *m, const UserConfig *cfg, char *err, size_t errlen);
+int manager_save(Manager *m, const UserConfig *cfg, bool manual, char *err, size_t errlen);
 int manager_start(Manager *m, const UserConfig *cfg, char *err, size_t errlen);
-bool manager_toggle_debug(Manager *m);
 bool manager_stop(Manager *m);
 int manager_shutdown(Manager *m, int timeout_ms, char *err, size_t errlen);
 void manager_reap_finished(Manager *m); /* call from GUI thread periodically */
+StrList manager_take_logs(Manager *m);
 void manager_state(Manager *m, ManagerState *out);
 void manager_state_free(ManagerState *s);
 

@@ -33,6 +33,7 @@ typedef struct {
 } DivertPacket;
 
 bool divert_packet_parse(DivertPacket *p, uint8_t *raw, size_t len);
+bool divert_dns_destination(const AddrPort *remote);
 void divert_packet_reflect(DivertPacket *p, const AddrPort *src, const AddrPort *dst);
 bool divert_tuple_equal(const DivertTuple *a, const DivertTuple *b);
 uint32_t divert_tuple_hash(const DivertTuple *t);

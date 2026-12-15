@@ -20,4 +20,6 @@ void divert_matcher_free(DivertProcessMatcher *m);
 int divert_matcher_matches(DivertProcessMatcher *m, const DivertTuple *key,
                            char **route_out, char **app_out, char *err, size_t errlen);
 
+int divert_match_pid(DivertProcessMatcher *m, const DivertTuple *key, uint32_t pid,
+                     char **route_out, char **app_out, char *err, size_t errlen);
 #endif

@@ -23,7 +23,6 @@ struct DivertProxy {
     char *socks5;
     uint16_t relay_port;
     int connect_timeout_seconds;
-    int max_connections;
     /* options */
     char *dll_dir;
     DivertHandlerFn handler;     /* default single handler (custom or built-in socks) */
@@ -37,7 +36,7 @@ struct DivertProxy {
     volatile LONG started;
 };
 
-void divert_log_closed(DivertProxy *p, const AddrPort *remote, const char *app, const char *host, const char *err);
+void divert_log_closed(DivertProxy *p, const AddrPort *remote, const char *app, const char *err);
 
 /* selectRoute(path, remote) on normalized proxy config. Returns route name
  * borrowed from proxy ("default", route name, or ""). */

@@ -1,4 +1,5 @@
 #include "divert_routing.h"
+#include <stdio.h>
 #include <string.h>
 
 #define ROUTER_BUCKETS 8192
@@ -45,12 +46,11 @@ struct DivertRouter {
     size_t direct_count;
     size_t pending_count;
     DivertOwnerJob **queue;
-    int queue_cap;
-    int queue_head, queue_tail, queue_len;
+    size_t queue_cap;
+    size_t queue_head, queue_tail, queue_len;
     bool jobs_closed;
     bool stopping;
     int64_t next_sweep_ms;
-    uint64_t fallbacks[5];
 };
 
 static size_t bucket_of(const DivertTuple *key) {
@@ -82,8 +82,8 @@ void divert_router_free(DivertRouter *r) {
     DivertOwnerJob **seen = NULL;
     size_t nseen = 0, capseen = 0;
     if (r->queue_cap > 0) {
-        for (int i = 0; i < r->queue_len; i++) {
-            int idx = (r->queue_head + i) % r->queue_cap;
+        for (size_t i = 0; i < r->queue_len; i++) {
+            size_t idx = (r->queue_head + i) % r->queue_cap;
             if (!r->queue[idx]) continue;
             if (nseen == capseen) { capseen = capseen ? capseen * 2 : 16; seen = xrealloc(seen, capseen * sizeof(*seen)); }
             seen[nseen++] = r->queue[idx];
@@ -195,13 +195,22 @@ static void pending_del(DivertRouter *r, const DivertTuple *key) {
 }
 
 /* queue (mu held for enqueue; next_job uses cond) */
-static bool queue_try_push(DivertRouter *r, DivertOwnerJob *job) {
-    if (r->queue_cap <= 0 || r->queue_len >= r->queue_cap) return false;
+static void queue_push(DivertRouter *r, DivertOwnerJob *job) {
+    if (r->queue_len == r->queue_cap) {
+        size_t cap = r->queue_cap * 2;
+        DivertOwnerJob **jobs = xmalloc(cap * sizeof(*jobs));
+        for (size_t i = 0; i < r->queue_len; ++i)
+            jobs[i] = r->queue[(r->queue_head + i) % r->queue_cap];
+        free(r->queue);
+        r->queue = jobs;
+        r->queue_cap = cap;
+        r->queue_head = 0;
+        r->queue_tail = r->queue_len;
+    }
     r->queue[r->queue_tail] = job;
     r->queue_tail = (r->queue_tail + 1) % r->queue_cap;
     r->queue_len++;
     WakeConditionVariable(&r->jobs_cond);
-    return true;
 }
 
 DivertOwnerJob *divert_router_next_job(DivertRouter *r) {
@@ -229,7 +238,7 @@ static void finish_pending(DivertRouter *r, DivertOwnerJob *job, int64_t now, bo
     r->inject(r->inject_ctx, job->p.raw, job->p.raw_len, &job->addr, false);
 }
 
-void divert_router_resolve(DivertRouter *r, DivertOwnerJob *job) {
+void divert_router_resolve(DivertRouter *r, DivertOwnerJob *job, DivertLogFn logger, void *ctx) {
     if (!job) return;
     EnterCriticalSection(&r->mu);
     PendingEntry *e = pending_find(r, &job->p.key);
@@ -250,12 +259,10 @@ void divert_router_resolve(DivertRouter *r, DivertOwnerJob *job) {
         return;
     }
     if (rc != 0) {
-        r->fallbacks[0]++;
         finish_pending(r, job, now, true);
     } else if (!route || !*route) {
         finish_pending(r, job, now, true);
     } else if (divert_flow_add_route(r->table, &job->p, route, app, errbuf, sizeof(errbuf))) {
-        r->fallbacks[3]++;
         finish_pending(r, job, now, false);
     } else {
         pending_del(r, &job->p.key);
@@ -264,6 +271,16 @@ void divert_router_resolve(DivertRouter *r, DivertOwnerJob *job) {
         if (mapped && !drop) r->inject(r->inject_ctx, job->p.raw, job->p.raw_len, &job->addr, true);
     }
     LeaveCriticalSection(&r->mu);
+    const DivertTuple *key = &job->p.key;
+    bool dns = key->remote.port == 53;
+    if (logger && rc != 0) {
+        char local[160], remote[160], line[2048];
+        addrport_format(&key->local, local, sizeof(local));
+        addrport_format(&key->remote, remote, sizeof(remote));
+        snprintf(line, sizeof(line), "TCP%s %s → %s，按直连处理：进程查询失败 %s",
+                 dns ? " DNS(53)" : "", local, remote, errbuf);
+        logger(ctx, line);
+    }
     free(route); free(app);
     job_free(job);
 }
@@ -283,7 +300,7 @@ void divert_router_process(DivertRouter *r, uint8_t *raw, size_t len, DivertAddr
         return;
     }
     int64_t now = now_ms();
-    if (r->stopping) {
+    if (r->stopping || divert_dns_destination(&p.key.remote)) {
         r->inject(r->inject_ctx, raw, len, addr, false);
         LeaveCriticalSection(&r->mu);
         return;
@@ -320,17 +337,6 @@ void divert_router_process(DivertRouter *r, uint8_t *raw, size_t len, DivertAddr
         LeaveCriticalSection(&r->mu);
         return;
     }
-    if ((int)(r->direct_count + r->pending_count) >= DIVERT_DECISION_LIMIT) {
-        /* The queue bounds pending decisions. Evict only a completed direct
-         * decision; established packets without a mapping still pass through. */
-        r->fallbacks[4]++;
-        if (r->oldest) direct_del(r, &r->oldest->key);
-        else {
-            r->inject(r->inject_ctx, raw, len, addr, false);
-            LeaveCriticalSection(&r->mu);
-            return;
-        }
-    }
     if (addr->Flags & DIVERT_IMPOSTOR_FLAG) {
         direct_put(r, &p.key, p.seq, now + DIVERT_DIRECT_IDLE_TIMEOUT_MS);
         r->inject(r->inject_ctx, raw, len, addr, false);
@@ -355,17 +361,11 @@ void divert_router_process(DivertRouter *r, uint8_t *raw, size_t len, DivertAddr
     job->addr = *addr;
     job->deadline_ms = now + DIVERT_OWNER_LOOKUP_TIMEOUT_MS;
     pending_put(r, &p.key, job);
-    if (!queue_try_push(r, job)) {
-        r->fallbacks[1]++;
-        finish_pending(r, job, now, true);
-        LeaveCriticalSection(&r->mu);
-        job_free(job); /* never queued: nobody else will free it */
-        return;
-    }
+    queue_push(r, job);
     LeaveCriticalSection(&r->mu);
 }
 
-void divert_router_expire(DivertRouter *r, int64_t now) {
+void divert_router_expire(DivertRouter *r, int64_t now, DivertLogFn logger, void *logger_ctx) {
     EnterCriticalSection(&r->mu);
     DivertOwnerJob **jobs = NULL;
     size_t nj = 0, capj = 0;
@@ -375,8 +375,10 @@ void divert_router_expire(DivertRouter *r, int64_t now) {
                 if (nj == capj) { capj = capj ? capj * 2 : 16; jobs = xrealloc(jobs, capj * sizeof(*jobs)); }
                 jobs[nj++] = e->job;
             }
+    /* Workers may free expired jobs as soon as we unlock. */
+    DivertTuple *expired = logger && nj ? xmalloc(nj * sizeof(*expired)) : NULL;
     for (size_t i = 0; i < nj; i++) {
-        r->fallbacks[2]++;
+        if (expired) expired[i] = jobs[i]->p.key;
         finish_pending(r, jobs[i], now, true);
     }
     free(jobs);
@@ -394,12 +396,18 @@ void divert_router_expire(DivertRouter *r, int64_t now) {
         r->next_sweep_ms = now + 60 * 1000;
     }
     LeaveCriticalSection(&r->mu);
-}
-
-void divert_router_take_fallbacks(DivertRouter *r, uint64_t out5[5]) {
-    EnterCriticalSection(&r->mu);
-    for (int i = 0; i < 5; i++) { out5[i] = r->fallbacks[i]; r->fallbacks[i] = 0; }
-    LeaveCriticalSection(&r->mu);
+    if (expired) {
+        for (size_t i = 0; i < nj; i++) {
+            char local[160], remote[160], line[512];
+            addrport_format(&expired[i].local, local, sizeof(local));
+            addrport_format(&expired[i].remote, remote, sizeof(remote));
+            snprintf(line, sizeof(line), "TCP%s 进程查询超时（限时 %d ms），按直连处理：%s → %s",
+                     expired[i].remote.port == 53 ? " DNS(53)" : "",
+                     DIVERT_OWNER_LOOKUP_TIMEOUT_MS, local, remote);
+            logger(logger_ctx, line);
+        }
+        free(expired);
+    }
 }
 
 void divert_router_stop(DivertRouter *r) {

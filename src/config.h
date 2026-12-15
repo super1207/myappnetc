@@ -12,7 +12,7 @@
 typedef struct {
     StrList apps;
     char *socks5;
-    StrList domains;
+
     bool auto_start_proxy;
     bool dark_theme;
     bool legacy_filters_cleared; /* internal migration flag, never persisted */

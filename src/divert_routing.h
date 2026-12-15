@@ -16,21 +16,19 @@ typedef struct DivertRouter DivertRouter;
 
 #define DIVERT_OWNER_LOOKUP_TIMEOUT_MS 1000
 #define DIVERT_DIRECT_IDLE_TIMEOUT_MS (10 * 60 * 1000)
-#define DIVERT_DECISION_LIMIT 65536
 
 DivertRouter *divert_router_new(const DivertTargetSet *targets, DivertFlowTable *table,
                                 DivertOwnerFn owner, void *owner_ctx,
                                 DivertInjectFn inject, void *inject_ctx);
 void divert_router_free(DivertRouter *r);
 void divert_router_process(DivertRouter *r, uint8_t *raw, size_t len, DivertAddress *addr);
-void divert_router_expire(DivertRouter *r, int64_t now_ms_value);
+void divert_router_expire(DivertRouter *r, int64_t now_ms_value, DivertLogFn logger, void *logger_ctx);
 void divert_router_stop(DivertRouter *r);
-void divert_router_take_fallbacks(DivertRouter *r, uint64_t out5[5]);
 
 /* Worker support (run loop owns threads).
  * Pop returns job handle or NULL when queue closed+empty. */
 typedef struct DivertOwnerJob DivertOwnerJob;
 DivertOwnerJob *divert_router_next_job(DivertRouter *r); /* blocks */
-void divert_router_resolve(DivertRouter *r, DivertOwnerJob *job);
+void divert_router_resolve(DivertRouter *r, DivertOwnerJob *job, DivertLogFn logger, void *ctx);
 
 #endif

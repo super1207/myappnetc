@@ -1,5 +1,6 @@
 #include "divert_internal.h"
 #include "divert_driver.h"
+#include "divert_udp.h"
 #include "divert_packet.h"
 #include "divert_flows.h"
 #include "divert_routing.h"
@@ -26,6 +27,7 @@ typedef struct {
 typedef struct {
     DivertProxy *proxy;
     DivertDriver *driver;
+    UdpRouter *udp;
     DivertFlowTable *table;
     DivertRouter *router;
     DivertProcessMatcher *matcher;
@@ -74,7 +76,7 @@ static void relay_close(Relay *r, const char *error) {
     if (error) {
         if (*error && WaitForSingleObject(r->run->relay_cancel, 0) != WAIT_OBJECT_0) {
             DivertTuple key = divert_flow_original(r->flow);
-            divert_log_closed(r->run->proxy, &key.remote, r->stream.app, r->stream.host, error);
+            divert_log_closed(r->run->proxy, &key.remote, r->stream.app, error);
         }
         reset_tcp(r->conn);
         reset_tcp(r->stream.upstream);
@@ -82,8 +84,6 @@ static void relay_close(Relay *r, const char *error) {
         closesocket(r->conn);
         closesocket(r->stream.upstream);
     }
-    free(r->stream.host);
-    free(r->stream.prefix);
     for (int i = 0; i < 2; i++) free(r->pipes[i].data);
     divert_flow_release(r->run->table, r->flow);
     free(r);
@@ -124,9 +124,6 @@ static DWORD WINAPI setup_thread(LPVOID arg) {
             relay_close(r, err);
             continue;
         }
-        r->pipes[0].data = (char *)r->stream.prefix;
-        r->pipes[0].size = (int)r->stream.len;
-        r->stream.prefix = NULL;
         unsigned idx = (unsigned)InterlockedIncrement(&rc->next_relay) % RELAY_WORKERS;
         if (!enqueue(rc->relays[idx].incoming, r)) relay_close(r, "中继队列不可用");
     }
@@ -214,8 +211,7 @@ static DWORD WINAPI relay_thread(LPVOID arg) {
             int code = poll_error;
             if (events & (POLLERR | POLLNVAL)) code = WSAECONNRESET;
             for (int j = 0; !code && j < 2; j++) {
-                code = pump(&r->pipes[j], &pair[j], &pair[1-j],
-                            r->stream.proxied ? &traffic_bytes[j] : NULL);
+                code = pump(&r->pipes[j], &pair[j], &pair[1-j], &traffic_bytes[j]);
                 if (code == WSAEWOULDBLOCK) code = 0;
             }
             if (!code && !(r->pipes[0].done && r->pipes[1].done)) continue;
@@ -350,6 +346,7 @@ static DWORD WINAPI recv_thread(LPVOID arg) {
             }
             return 0;
         }
+        if (rc->udp && udp_submit(rc->udp, buf, n, &addr)) continue;
         divert_router_process(rc->router, buf, n, &addr);
     }
 }
@@ -359,7 +356,7 @@ static DWORD WINAPI worker_thread(LPVOID arg) {
     for (;;) {
         DivertOwnerJob *job = divert_router_next_job(rc->router);
         if (!job) return 0;
-        divert_router_resolve(rc->router, job);
+        divert_router_resolve(rc->router, job, rc->proxy->logger, rc->proxy->logger_ctx);
     }
 }
 
@@ -373,11 +370,9 @@ static DWORD WINAPI janitor_thread(LPVOID arg) {
             return 0;
         }
         int64_t now = now_ms();
-        divert_router_expire(rc->router, now);
+        divert_router_expire(rc->router, now, rc->proxy->logger, rc->proxy->logger_ctx);
         if (now < next_maintenance) continue;
         next_maintenance = now + 1000;
-        uint64_t counts[5];
-        divert_router_take_fallbacks(rc->router, counts);
         divert_flow_expire(rc->table, now);
     }
 }
@@ -462,6 +457,11 @@ int divert_run_internal(DivertProxy *p, char *err, size_t errlen) {
     }
     {
         char *filter = divert_packet_filter(&p->target_set, p->relay_port);
+        if (p->default_handler_ctx) {
+            char *both = xasprintf("(%s) or (outbound and udp and !loopback and !impostor)", filter);
+            free(filter);
+            filter = both;
+        }
         rc.driver = divert_driver_open(p->dll_dir, filter, p->windivert_priority, lerr, sizeof(lerr));
         free(filter);
         if (!rc.driver) {
@@ -471,13 +471,17 @@ int divert_run_internal(DivertProxy *p, char *err, size_t errlen) {
             goto cleanup_no_run;
         }
     }
-    rc.table = divert_flow_table_new(p->relay_port, p->max_connections);
+    rc.table = divert_flow_table_new(p->relay_port);
     rc.matcher = divert_matcher_new(divert_proxy_select_route, p);
     rc.router = divert_router_new(&p->target_set, rc.table, owner_fn, &rc, inject_adapter, &rc);
     HANDLE accepts[2] = {NULL, NULL};
     HANDLE workers[4] = {NULL};
     HANDLE recv_th = NULL, janitor_th = NULL;
     AcceptJob ajobs[2];
+    if (p->default_handler_ctx) {
+        rc.udp = udp_start(p, rc.driver, rc.matcher, rc.relay_cancel, traffic_bytes);
+        if (!rc.udp) goto spawn_failed;
+    }
     if (!start_workers(&rc)) goto spawn_failed;
     for (int i = 0; i < 2; i++) {
         ajobs[i].run = &rc;
@@ -540,6 +544,7 @@ stop:
     for (int i = 0; i < 4; i++)
         if (workers[i]) { WaitForSingleObject(workers[i], INFINITE); CloseHandle(workers[i]); }
     if (janitor_th) { WaitForSingleObject(janitor_th, INFINITE); CloseHandle(janitor_th); }
+    udp_free(rc.udp);
     divert_router_free(rc.router);
     divert_matcher_free(rc.matcher);
     divert_flow_table_free(rc.table);

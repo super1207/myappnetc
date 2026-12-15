@@ -1,5 +1,4 @@
 #include "config.h"
-#include "domain.h"
 #include "json.h"
 #include <string.h>
 #include <stdio.h>
@@ -10,12 +9,10 @@
 void user_config_init(UserConfig *c) {
     memset(c, 0, sizeof(*c));
     sl_init(&c->apps);
-    sl_init(&c->domains);
     c->socks5 = xstrdup("127.0.0.1:7890");
 }
 void user_config_free(UserConfig *c) {
     sl_free(&c->apps);
-    sl_free(&c->domains);
     free(c->socks5);
     memset(c, 0, sizeof(*c));
 }
@@ -23,8 +20,6 @@ void user_config_copy(UserConfig *dst, const UserConfig *src) {
     user_config_init(dst);
     sl_free(&dst->apps);
     sl_copy_into(&dst->apps, &src->apps);
-    sl_free(&dst->domains);
-    sl_copy_into(&dst->domains, &src->domains);
     free(dst->socks5);
     dst->socks5 = xstrdup(src->socks5 ? src->socks5 : "");
     dst->auto_start_proxy = src->auto_start_proxy;
@@ -51,17 +46,10 @@ void user_config_clean(UserConfig *c) {
     StrList apps = clean_list(&c->apps);
     sl_free(&c->apps);
     c->apps = apps;
-    StrList domains = clean_list(&c->domains);
-    sl_free(&c->domains);
-    c->domains = domains;
     char *t = trim_space(c->socks5);
     free(c->socks5);
     if (*t) c->socks5 = t;
     else { free(t); c->socks5 = xstrdup("127.0.0.1:7890"); }
-}
-
-static int cmp_qsort(const void *a, const void *b) {
-    return strcmp(*(char *const *)a, *(char *const *)b);
 }
 
 int validate_user_config(UserConfig *cfg, char *err, size_t errlen) {
@@ -70,28 +58,6 @@ int validate_user_config(UserConfig *cfg, char *err, size_t errlen) {
     user_config_clean(cfg);
     if (divert_validate_endpoints(&cfg->apps, cfg->socks5, (uint16_t)MYAPPNET_RELAY_PORT, err, errlen))
         return -1;
-    for (size_t i = 0; i < cfg->domains.len; i++) {
-        char derr[512];
-        char *nd = normalize_domain(cfg->domains.items[i], derr, sizeof(derr));
-        if (!nd) {
-            set_err(err, errlen, "第 %zu 个域名无效：%s", i + 1, derr);
-            return -1;
-        }
-        free(cfg->domains.items[i]);
-        cfg->domains.items[i] = nd;
-    }
-    /* uniqueSorted */
-    if (cfg->domains.len > 1) {
-        qsort(cfg->domains.items, cfg->domains.len, sizeof(char *), cmp_qsort);
-        size_t w = 1;
-        for (size_t r = 1; r < cfg->domains.len; r++) {
-            if (strcmp(cfg->domains.items[r], cfg->domains.items[w - 1]) != 0)
-                cfg->domains.items[w++] = cfg->domains.items[r];
-            else
-                free(cfg->domains.items[r]);
-        }
-        cfg->domains.len = w;
-    }
     return 0;
 }
 
@@ -211,13 +177,6 @@ int load_user_config(const char *path, UserConfig *out, char *err, size_t errlen
                 rc = -1;
             }
         }
-        if (rc == 0 && (v = json_obj_get_fold(root, "domains")) != NULL) {
-            sl_free(&cfg.domains);
-            if (json_str_list(v, &cfg.domains, detail, sizeof(detail)) != 0) {
-                set_err(err, errlen, "解析配置文件失败：%s", detail);
-                rc = -1;
-            }
-        }
         if (rc == 0) {
             fixed_ignored = json_obj_get_fold(root, "relay_port") != NULL ||
                             json_obj_get_fold(root, "windivert_priority") != NULL ||
@@ -258,7 +217,7 @@ int load_user_config(const char *path, UserConfig *out, char *err, size_t errlen
             }
             sl_free(&tmp1);
             sl_free(&tmp2);
-            legacy = has1 || has2;
+            legacy = has1 || has2 || json_obj_get_fold(root, "domains") != NULL;
         }
     }
     json_free(root);
@@ -330,10 +289,6 @@ int save_user_config(const char *path, const UserConfig *cfg_in, char *err, size
     json_write_string_array(&b, &cfg.apps, true);
     sb_puts(&b, ",\n  \"socks5\": ");
     json_escape_into(&b, cfg.socks5);
-    if (cfg.domains.len > 0) {
-        sb_puts(&b, ",\n  \"domains\": ");
-        json_write_string_array(&b, &cfg.domains, true);
-    }
     if (cfg.auto_start_proxy) sb_puts(&b, ",\n  \"auto_start_proxy\": true");
     if (cfg.dark_theme) {
         sb_puts(&b, ",\n  \"theme\": \"dark\"");

@@ -1,6 +1,4 @@
 #include "manager.h"
-#include "domain.h"
-#include "forward.h"
 #include "relayport.h"
 #include "windivert_embed.h"
 #include "divert.h"
@@ -14,7 +12,6 @@ typedef struct Session {
     HANDLE thread;
     HANDLE ready_thread;
     DivertProxy *proxy;
-    Forwarder *forwarder;
     char *runtime_dir;
     struct Session *next_finished;
 } Session;
@@ -26,7 +23,6 @@ struct Manager {
     ManagerStatus status;
     char *last_error;
     StrList logs;
-    volatile LONG debug_mode;
     Session *running;
     Session *finished;    /* completed sessions awaiting reap (GUI thread) */
 };
@@ -69,7 +65,7 @@ Manager *manager_new(const char *config_path, char *err, size_t errlen) {
     m->last_error = xstrdup("");
     sl_init(&m->logs);
     if (cfg.legacy_filters_cleared)
-        append_log_locked(m, "旧版 IP/端口目标过滤已移除。请在“目标域名”中填写域名；留空则全部转发。");
+        append_log_locked(m, "旧版目标过滤规则已忽略。现在仅按应用转发 TCP 和 UDP 流量。");
     if (cfg.fixed_options_ignored)
         append_log_locked(m, "relay_port、windivert_priority、allow_unknown_direct 已改为内置固定值，配置中的旧值已忽略；保存配置后将自动清理。");
     return m;
@@ -101,22 +97,35 @@ void manager_free(Manager *m) {
     free(m);
 }
 
-int manager_save(Manager *m, const UserConfig *cfg_in, char *err, size_t errlen) {
+static bool proxy_settings_changed(const UserConfig *a, const UserConfig *b) {
+    if (strcmp(a->socks5, b->socks5) || a->apps.len != b->apps.len) return true;
+    for (size_t i = 0; i < a->apps.len; ++i)
+        if (strcmp(a->apps.items[i], b->apps.items[i])) return true;
+    return false;
+}
+
+int manager_save(Manager *m, const UserConfig *cfg_in, bool manual, char *err, size_t errlen) {
     UserConfig cleaned;
     user_config_copy(&cleaned, cfg_in);
-    if (validate_user_config(&cleaned, err, errlen) != 0) {
-        user_config_free(&cleaned);
-        return -1;
-    }
+    int result = validate_user_config(&cleaned, err, errlen);
     EnterCriticalSection(&m->mu);
-    if (save_user_config(m->config_path, &cleaned, err, errlen) != 0) {
+    if (result != 0 || save_user_config(m->config_path, &cleaned, err, errlen) != 0) {
+        if (manual) {
+            char *message = xasprintf("配置保存失败：%s", err);
+            append_log_locked(m, message);
+            free(message);
+        }
         LeaveCriticalSection(&m->mu);
         user_config_free(&cleaned);
         return -1;
     }
+    bool changed = proxy_settings_changed(&m->config, &cleaned);
+    bool restart = changed && (m->status == MGR_STARTING || m->status == MGR_RUNNING);
+    if (manual || changed) {
+        append_log_locked(m, restart ? "配置已保存。重新启动代理后应用更改。" : "配置已保存。");
+    }
     user_config_free(&m->config);
     m->config = cleaned;
-    append_log_locked(m, "配置已保存。重新启动代理后应用更改。");
     LeaveCriticalSection(&m->mu);
     return 0;
 }
@@ -126,13 +135,6 @@ static void manager_engine_log(void *ctx, const char *line) {
     EnterCriticalSection(&m->mu);
     append_log_locked(m, line);
     LeaveCriticalSection(&m->mu);
-}
-
-bool manager_toggle_debug(Manager *m) {
-    bool enabled = InterlockedXor(&m->debug_mode, 1) == 0;
-    manager_engine_log(m, enabled ? "调试模式已开启，新连接将读取首包识别域名。"
-                                  : "调试模式已关闭，仅配置域名规则时读取首包。");
-    return enabled;
 }
 
 /* ---- session threads ---- */
@@ -210,7 +212,6 @@ static void session_free(Session *s) {
     if (s->thread) { WaitForSingleObject(s->thread, INFINITE); CloseHandle(s->thread); }
     if (s->ready_thread) { WaitForSingleObject(s->ready_thread, INFINITE); CloseHandle(s->ready_thread); }
     if (s->proxy) divert_free(s->proxy);
-    if (s->forwarder) forwarder_free(s->forwarder);
     free(s->runtime_dir);
     if (s->done_event) CloseHandle(s->done_event);
     free(s);
@@ -228,34 +229,20 @@ int manager_start(Manager *m, const UserConfig *cfg_in, char *err, size_t errlen
     divert_config_init(&engine);
     sl_copy_into(&engine.apps, &cleaned.apps);
     engine.relay_port = (uint16_t)MYAPPNET_RELAY_PORT;
-    DomainMatcher matcher;
-    memset(&matcher, 0, sizeof(matcher));
-    sl_init(&matcher.exact);
-    sl_init(&matcher.suffixes);
-    if (domain_compile_list(&cleaned.domains, &matcher, err, errlen) != 0) {
-        divert_config_free(&engine);
-        user_config_free(&cleaned);
-        return -1;
-    }
+    engine.socks5 = xstrdup(cleaned.socks5);
     if (engine.relay_port == 0) {
         uint16_t port = 0;
         AddrPort proxy_addr;
         if (!addrport_parse(cleaned.socks5, &proxy_addr) ||
             find_free_relay_port(proxy_addr.port, &port, err, errlen) != 0) {
-            domain_matcher_free(&matcher);
             divert_config_free(&engine);
             user_config_free(&cleaned);
             return -1;
         }
         engine.relay_port = port;
     }
-    Forwarder *handler = forwarder_new(cleaned.socks5, &matcher, 10 * 1000);
-    handler->debug_mode = &m->debug_mode;
-    forwarder_set_logger(handler, manager_engine_log, m);
-    domain_matcher_free(&matcher);
     char *runtime_dir = NULL;
     if (ensure_windivert_runtime(&runtime_dir, err, errlen) != 0) {
-        forwarder_free(handler);
         divert_config_free(&engine);
         user_config_free(&cleaned);
         return -1;
@@ -264,14 +251,11 @@ int manager_start(Manager *m, const UserConfig *cfg_in, char *err, size_t errlen
     memset(&opts, 0, sizeof(opts));
     opts.windivert_priority = (int16_t)MYAPPNET_WINDIVERT_PRIORITY;
     opts.dll_dir = runtime_dir;
-    opts.handler = forwarder_handle;
-    opts.handler_ctx = handler;
     opts.logger = manager_engine_log;
     opts.logger_ctx = m;
     DivertProxy *proxy = divert_new(&engine, &opts, err, errlen);
     divert_config_free(&engine);
     if (!proxy) {
-        forwarder_free(handler);
         free(runtime_dir);
         user_config_free(&cleaned);
         return -1;
@@ -280,7 +264,6 @@ int manager_start(Manager *m, const UserConfig *cfg_in, char *err, size_t errlen
     if (m->running != NULL) {
         LeaveCriticalSection(&m->mu);
         divert_free(proxy);
-        forwarder_free(handler);
         free(runtime_dir);
         user_config_free(&cleaned);
         set_err(err, errlen, "interception is already starting or running");
@@ -289,7 +272,6 @@ int manager_start(Manager *m, const UserConfig *cfg_in, char *err, size_t errlen
     if (save_user_config(m->config_path, &cleaned, err, errlen) != 0) {
         LeaveCriticalSection(&m->mu);
         divert_free(proxy);
-        forwarder_free(handler);
         free(runtime_dir);
         user_config_free(&cleaned);
         return -1;
@@ -297,7 +279,6 @@ int manager_start(Manager *m, const UserConfig *cfg_in, char *err, size_t errlen
     Session *session = xmalloc(sizeof(*session));
     memset(session, 0, sizeof(*session));
     session->proxy = proxy;
-    session->forwarder = handler;
     session->runtime_dir = runtime_dir;
     session->done_event = CreateEventA(NULL, TRUE, FALSE, NULL);
     if (!session->done_event) goto start_failed;
@@ -373,6 +354,14 @@ int manager_shutdown(Manager *m, int timeout_ms, char *err, size_t errlen) {
     return -1;
 }
 
+StrList manager_take_logs(Manager *m) {
+    EnterCriticalSection(&m->mu);
+    StrList pending = m->logs;
+    sl_init(&m->logs);
+    LeaveCriticalSection(&m->mu);
+    return pending;
+}
+
 void manager_state(Manager *m, ManagerState *out) {
     memset(out, 0, sizeof(*out));
     EnterCriticalSection(&m->mu);
@@ -381,12 +370,10 @@ void manager_state(Manager *m, ManagerState *out) {
     user_config_copy(&out->config, &m->config);
     user_config_clean(&out->config);
     out->config_path = xstrdup(m->config_path);
-    sl_copy_into(&out->logs, &m->logs);
     LeaveCriticalSection(&m->mu);
 }
 void manager_state_free(ManagerState *s) {
     free(s->last_error);
     user_config_free(&s->config);
     free(s->config_path);
-    sl_free(&s->logs);
 }

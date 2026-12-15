@@ -31,7 +31,6 @@ void divert_config_copy(DivertConfig *dst, const DivertConfig *src) {
     dst->socks5 = xstrdup(src->socks5 ? src->socks5 : "");
     dst->relay_port = src->relay_port;
     dst->connect_timeout_seconds = src->connect_timeout_seconds;
-    dst->max_connections = src->max_connections;
 }
 
 /* ---- apps matching (Config.matches) ---- */
@@ -94,12 +93,10 @@ static int normalize_config(DivertConfig *cfg, bool custom_handler,
         return -1;
     if (cfg->relay_port == 0) cfg->relay_port = 34010;
     if (cfg->connect_timeout_seconds == 0) cfg->connect_timeout_seconds = 10;
-    if (cfg->max_connections == 0) cfg->max_connections = 4096;
     if (divert_validate_endpoints(&cfg->apps, custom_handler ? NULL : cfg->socks5,
                                   cfg->relay_port, err, errlen)) return -1;
-    if (cfg->connect_timeout_seconds < 1 || cfg->connect_timeout_seconds > 120 ||
-        cfg->max_connections < 1 || cfg->max_connections > 16000) {
-        set_err(err, errlen, "invalid timeout (1..120) or max_connections (1..16000)");
+    if (cfg->connect_timeout_seconds < 1 || cfg->connect_timeout_seconds > 120) {
+        set_err(err, errlen, "invalid timeout (1..120)");
         return -1;
     }
     return 0;
@@ -138,17 +135,15 @@ static int socks_handler(void *ctx, HANDLE cancel, SOCKET conn, const AddrPort *
                          DivertStream *stream, char *err, size_t errlen) {
     (void)conn;
     SocksCtx *s = ctx;
-    stream->proxied = true;
     stream->upstream = divert_dial_socks(cancel, s->socks5, target, s->timeout_ms, err, errlen);
     return stream->upstream == INVALID_SOCKET ? -1 : 0;
 }
 
-void divert_log_closed(DivertProxy *p, const AddrPort *remote, const char *app, const char *host, const char *err) {
+void divert_log_closed(DivertProxy *p, const AddrPort *remote, const char *app, const char *err) {
     if (!p->logger) return;
     char rs[160];
     addrport_format(remote, rs, sizeof(rs));
-    char *line = host && *host ? xasprintf("[%s] 连接已关闭：%s (%s)，原因：%s", app, host, rs, err)
-                               : xasprintf("[%s] 连接已关闭：%s，原因：%s", app, rs, err);
+    char *line = xasprintf("[%s] 连接已关闭：%s，原因：%s", app, rs, err);
     p->logger(p->logger_ctx, line);
     free(line);
 }
@@ -345,7 +340,6 @@ DivertProxy *divert_new(const DivertConfig *cfg_in, const DivertOptions *opts, c
     cfg.socks5 = NULL;
     p->relay_port = cfg.relay_port;
     p->connect_timeout_seconds = cfg.connect_timeout_seconds;
-    p->max_connections = cfg.max_connections;
     if (ncompiled > 0) {
         p->routes = compiled;
         p->nroutes = ncompiled;
@@ -530,11 +524,6 @@ int divert_config_load_file(const char *path, DivertConfig *out, char *err, size
             long long x;
             if (v->type != J_NUMBER || !parse_json_int(v->string, &x)) { set_err(err, errlen, "json: cannot unmarshal number into int"); goto fail; }
             tmp.connect_timeout_seconds = (int)x;
-        }
-        if ((v = json_obj_get_fold(root, "max_connections")) != NULL && v->type != J_NULL) {
-            long long x;
-            if (v->type != J_NUMBER || !parse_json_int(v->string, &x)) { set_err(err, errlen, "json: cannot unmarshal number into int"); goto fail; }
-            tmp.max_connections = (int)x;
         }
         if ((v = json_obj_get_fold(root, "targets")) != NULL && v->type != J_NULL) {
             if (v->type != J_ARRAY) { set_err(err, errlen, "json: cannot unmarshal into targets"); goto fail; }

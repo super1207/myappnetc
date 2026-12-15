@@ -24,17 +24,15 @@ struct DivertFlowTable {
     DivertFlow **forward_heads;
     DivertFlow **reverse_heads;
     DivertFlow **all;
-    size_t count, active;
+    size_t count;
     DivertFlow *oldest, *newest;
     size_t all_cap;
-    uint64_t reclaimed;
     uint16_t next_port;
     uint16_t relay;
-    int limit;
     bool stopping;
 };
 
-DivertFlowTable *divert_flow_table_new(uint16_t relay_port, int limit) {
+DivertFlowTable *divert_flow_table_new(uint16_t relay_port) {
     DivertFlowTable *t = xmalloc(sizeof(*t));
     memset(t, 0, sizeof(*t));
     InitializeCriticalSection(&t->mu);
@@ -44,7 +42,6 @@ DivertFlowTable *divert_flow_table_new(uint16_t relay_port, int limit) {
     memset(t->reverse_heads, 0, FLOW_BUCKETS * sizeof(DivertFlow *));
     t->next_port = 49152;
     t->relay = relay_port;
-    t->limit = limit;
     return t;
 }
 
@@ -109,7 +106,6 @@ static void unlink_flow(DivertFlowTable *t, DivertFlow *f) {
     while (*pp && *pp != f) pp = &(*pp)->next_reverse;
     if (*pp) *pp = f->next_reverse;
     unretain(t, f);
-    if (!f->claimed) t->active--;
     t->all[f->index] = t->all[--t->count];
     t->all[f->index]->index = f->index;
 }
@@ -137,16 +133,6 @@ int divert_flow_add_route(DivertFlowTable *t, const DivertPacket *p, const char 
         return -1;
     }
     expire_locked(t, now_ms());
-    /* Bound retained memory even with many different destination IPs. */
-    if (t->count >= 65536) {
-        DivertFlow *old = t->oldest;
-        while (old && !old->claimed) old = old->newer;
-        if (old) {
-            unlink_flow(t, old);
-            flow_free(old);
-            t->reclaimed++;
-        }
-    }
     DivertFlow *existing = lookup_forward(t, &p->key);
     if (existing) {
         if (existing->seq == p->seq) {
@@ -154,11 +140,6 @@ int divert_flow_add_route(DivertFlowTable *t, const DivertPacket *p, const char 
             return 0;
         }
         set_err(err, errlen, "previous tuple still draining; reconnect with a fresh source port");
-        LeaveCriticalSection(&t->mu);
-        return -1;
-    }
-    if ((int)t->active >= t->limit) {
-        set_err(err, errlen, "active connection limit reached");
         LeaveCriticalSection(&t->mu);
         return -1;
     }
@@ -182,7 +163,6 @@ int divert_flow_add_route(DivertFlowTable *t, const DivertPacket *p, const char 
         port = oldest_closed->translated;
         unlink_flow(t, oldest_closed);
         flow_free(oldest_closed);
-        t->reclaimed++;
     }
     if (port) {
         DivertFlow *f = xmalloc(sizeof(*f));
@@ -207,7 +187,6 @@ int divert_flow_add_route(DivertFlowTable *t, const DivertPacket *p, const char 
         }
         f->index = t->count;
         t->all[t->count++] = f;
-        t->active++;
         LeaveCriticalSection(&t->mu);
         return 0;
     }
@@ -267,7 +246,6 @@ void divert_flow_release(DivertFlowTable *t, DivertFlow *f) {
     EnterCriticalSection(&t->mu);
     f->has_conn = false;
     f->conn = INVALID_SOCKET;
-    t->active--;
     retain(t, f);
     LeaveCriticalSection(&t->mu);
 }
@@ -282,19 +260,6 @@ void divert_flow_stop(DivertFlowTable *t) {
     LeaveCriticalSection(&t->mu);
 }
 
-uint64_t divert_flow_take_reclaimed(DivertFlowTable *t) {
-    EnterCriticalSection(&t->mu);
-    uint64_t count = t->reclaimed;
-    t->reclaimed = 0;
-    LeaveCriticalSection(&t->mu);
-    return count;
-}
-size_t divert_flow_count(DivertFlowTable *t) {
-    EnterCriticalSection(&t->mu);
-    size_t n = t->active;
-    LeaveCriticalSection(&t->mu);
-    return n;
-}
 const char *divert_flow_app(DivertFlow *f) { return f->app; }
 const char *divert_flow_route(DivertFlow *f) { return f->route; }
 DivertTuple divert_flow_original(DivertFlow *f) { return f->original; }
